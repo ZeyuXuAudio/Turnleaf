@@ -11,7 +11,7 @@ Turnleaf stores the project link, file selection and sending switch as **workspa
 | `turnleaf.baseUrl` | `"https://www.overleaf.com"` | Overleaf server address. Set it before signing in to use a Server Pro installation. |
 | `turnleaf.browserPath` | `""` | Chromium-based browser (Chrome, Edge, Brave or Chromium) used for **Sign in with Browser**. Leave empty to detect one. |
 | `turnleaf.projectId` | `""` | Linked Overleaf project ID. Set by **Choose project**. |
-| `turnleaf.trackedFiles` | `[]` | Project-relative source files to review and synchronize (`.tex`, `.bib`, `.sty`, `.cls`). Set by **Choose files**; nothing is synchronized until files are chosen. |
+| `turnleaf.trackedFiles` | `[]` | Project-relative source files to review and synchronize (`.tex`, `.bib`, `.sty`, `.cls`, `.bst`, `.bbx`, `.cbx`, `.lbx`, `.def`, `.cfg`, `.clo`, `.ltx`). Set by **Choose files**; nothing is synchronized until files are chosen. |
 
 ## Syncing
 

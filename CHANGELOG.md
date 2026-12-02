@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Turnleaf are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- Template support files can be synchronized and commented on alongside `.tex`, `.bib`, `.sty` and `.cls`: BibTeX styles (`.bst`), biblatex styles (`.bbx`, `.cbx`, `.lbx`), and `.def`, `.cfg`, `.clo` and `.ltx` files. **Choose files** and the command line's `--all-sources` list them. Like other text files they must be UTF-8 with LF line endings; an older style file saved in Latin-1 or with CRLF line endings is refused with the line to fix.
+
 ## 0.10.8
 
 ### Added

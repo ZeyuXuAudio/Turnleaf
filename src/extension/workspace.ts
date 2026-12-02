@@ -20,7 +20,7 @@ import { ActionResult, ActionTarget, Cause, Press, PressTracker, Refusal, SEND_C
 import { annotatePdf } from '../core/pdf';
 import { ReviewComputer } from './reviewComputer';
 import { projectPanel, projectContent, ProjectView, OutgoingView, UndoView, Surface, SuggestionRow, ThreadDetail, Place, ReviewFilter, reviewFilterDefault, matchesThreadFilter, matchesSuggestionFilter } from './panel';
-import { validateTrackedFiles } from '../core/docState';
+import { sourceExtensionList, sourceExtensions, validateTrackedFiles } from '../core/docState';
 import { ReviewDiffDecorations } from './diffDecorations';
 import { markerStyle } from './markerStyle';
 import { historyPage, threadText } from './history';
@@ -1319,7 +1319,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     const choices = listed.paths.filter(valid).sort((a, b) => Number(b === rootDoc) - Number(a === rootDoc)), fresh = !scope.trackedFiles.length;
     // Local text files that Overleaf does not have yet: Send creates them there.
     // Hidden folders (.turnleaf, .git) and node_modules are left out; files.exclude applies.
-    const local = (await vscode.workspace.findFiles(new vscode.RelativePattern(scope.folder, '**/*.{tex,bib,sty,cls}'), undefined, 2000))
+    const local = (await vscode.workspace.findFiles(new vscode.RelativePattern(scope.folder, `**/*.{${sourceExtensions.join(',')}}`), undefined, 2000))
       .map(uri => relative(scope.folder.uri.fsPath, uri.fsPath).replace(/\\/g, '/'))
       .filter(path => valid(path) && !choices.includes(path) && !path.split('/').some(part => part.startsWith('.') || part === 'node_modules')).sort();
     const gone = scope.trackedFiles.filter(path => !choices.includes(path) && !local.includes(path));
@@ -1343,7 +1343,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     const selected = await vscode.window.showQuickPick(items, { title: 'Choose source files to synchronize', canPickMany: true, placeHolder: 'Selected files receive comments and participate in previews. Local-only files are created on Overleaf by Send.' });
     if (!selected) return;
     const paths = selected.flatMap(item => item.path && !item.picture ? [item.path] : []);
-    if (!paths.length) throw new SyncError('Choose at least one source file (.tex, .bib, .sty or .cls).', 'configuration');
+    if (!paths.length) throw new SyncError(`Choose at least one source file (${sourceExtensionList}).`, 'configuration');
     let picturesChanged = false;
     if (pictures) {
       const picked = selected.filter(item => item.picture).map(item => item.path!);

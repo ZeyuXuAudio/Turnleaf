@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { OverleafReader } from '../src/core/overleaf';
 import { SessionExpiredError } from '../src/core/errors';
+import { isSourcePath } from '../src/core/docState';
 import { threadFileName, type ThreadFile } from '../src/core/reviewFiles';
 import type { Inspection } from '../src/core/models';
 import {
@@ -94,7 +95,7 @@ export async function runCliLeg(input: CliLegInput): Promise<CliLegResult> {
     catch (error) { if (error instanceof SessionExpiredError) return { ...result, status: 'session-expired' }; throw error; }
     result.guard = nameGuard(input.projectId, projects);
     if (result.guard.passed) {
-      paths = (await reader.listSourceFiles(input.projectId)).paths.filter(path => /\.(tex|bib|sty|cls)$/i.test(path));
+      paths = (await reader.listSourceFiles(input.projectId)).paths.filter(isSourcePath);
       const start = await read();
       result.guard = nameGuard(input.projectId, projects, start.projectName);
     }

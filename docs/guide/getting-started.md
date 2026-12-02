@@ -71,7 +71,7 @@ Linking a different project turns sending off again and clears the file selectio
 
 The list has up to four groups:
 
-- Files on Overleaf, listed first: `.tex`, `.bib`, `.sty` and `.cls` files of the project.
+- Files on Overleaf, listed first: `.tex`, `.bib`, `.sty`, `.cls`, `.bst`, `.bbx`, `.cbx`, `.lbx`, `.def`, `.cfg`, `.clo` and `.ltx` files of the project.
 - **Only in the local folder**: local source files that are not on Overleaf yet. They are marked **new on Overleaf: created at Send**; Send creates them, together with any missing folders.
 - **Neither local nor on Overleaf**: previously selected files that no longer exist anywhere. They start unticked, so **OK** removes them from the selection.
 - **Pictures only in the local folder**: local PNG, JPG and PDF files that are not on Overleaf. Ticked pictures are uploaded at Send.

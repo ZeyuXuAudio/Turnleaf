@@ -109,7 +109,10 @@ test('malformed ranges, framing and tracked paths fail instead of producing gues
   const wrong = structuredClone(modernReply) as any[];
   wrong[0].trackedChanges[0].range.length = 999;
   assert.throws(() => normalizeDoc('main.tex', 'modern', wrong));
-  for (const path of ['../secret.tex', '/main.tex', 'a/../main.tex', 'image.png', 'a\\main.tex']) assert.throws(() => validateTrackedFiles([path]));
+  for (const path of ['../secret.tex', '/main.tex', 'a/../main.tex', 'image.png', 'a\\main.tex', 'notes.txt', 'style.bst.bak']) assert.throws(() => validateTrackedFiles([path]));
+  // Template support files are text documents on Overleaf too.
+  const templateFiles = ['IEEEtran.bst', 'styles/apa.bbx', 'apa.cbx', 'german.lbx', 'pkg.def', 'pkg.cfg', 'size10.clo', 'base.ltx', 'Plain.BST'];
+  assert.deepEqual(validateTrackedFiles(templateFiles), templateFiles);
   // No files chosen yet is a valid setting, but nothing can be read with it.
   assert.deepEqual(validateTrackedFiles([], { allowEmpty: true }), []);
   assert.throws(() => validateTrackedFiles([]), /Choose the source files to synchronize first/);

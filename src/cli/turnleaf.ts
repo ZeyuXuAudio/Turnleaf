@@ -10,7 +10,7 @@ import { OverleafReader } from '../core/overleaf';
 import { ProjectStore, isDecision } from '../core/projectStore';
 import { ReviewWorkflow, SyncService, fingerprint, pushReport, pullChanges, sameContent, type PushPlan } from '../core/folderWorkflow';
 import { LocalReviewFiles } from '../core/reviewFiles';
-import { validateTrackedFiles } from '../core/docState';
+import { isSourcePath, validateTrackedFiles } from '../core/docState';
 import { normalizeBaseUrl } from '../core/http';
 import { SessionExpiredError, SyncError, safeError } from '../core/errors';
 import { browserSignIn, findBrowser } from '../core/browserSignIn';
@@ -276,7 +276,7 @@ export async function run(argv: string[], io: Io): Promise<number> {
           const baseUrl = baseUrlOf(options, io);
           let paths: string[];
           if (typeof options.files === 'string') paths = asUsage(() => validateTrackedFiles((options.files as string).split(',').map(path => path.trim()).filter(Boolean)));
-          else paths = validateTrackedFiles((await (await connect(baseUrl, true)).listSourceFiles(projectId)).paths.filter(path => /\.(tex|bib|sty|cls)$/i.test(path)));
+          else paths = validateTrackedFiles((await (await connect(baseUrl, true)).listSourceFiles(projectId)).paths.filter(isSourcePath));
           const link: Link = { schema: 1, baseUrl, projectId, paths }, store = new ProjectStore(folder, link.baseUrl, link.projectId, link.paths);
           // exclusive creates .turnleaf/ with its .gitignore, so Git ignores cli.json from the start.
           await store.exclusive(async () => {

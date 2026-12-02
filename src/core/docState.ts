@@ -91,14 +91,25 @@ export function normalizeDoc(path: string, docId: string, reply: unknown[]): Doc
   return result;
 }
 
+/**
+ * Text source files that can be synchronized: LaTeX sources, bibliographies, and the
+ * support files of templates (BibTeX and biblatex styles, definitions, configurations).
+ * Overleaf keeps all of them as editable text documents.
+ */
+export const sourceExtensions = ['tex', 'bib', 'sty', 'cls', 'bst', 'bbx', 'cbx', 'lbx', 'def', 'cfg', 'clo', 'ltx'];
+const sourcePattern = new RegExp(`\\.(${sourceExtensions.join('|')})$`, 'i');
+export const isSourcePath = (path: string) => sourcePattern.test(path);
+/** The file types in words, for messages: ".tex, .bib, … or .ltx". */
+export const sourceExtensionList = sourceExtensions.slice(0, -1).map(e => '.' + e).join(', ') + ' or .' + sourceExtensions.at(-1);
+
 // allowEmpty: no files chosen yet is a valid setting, but nothing can be read or synchronized with it.
 export function validateTrackedFiles(paths: unknown, options: { allowEmpty?: boolean } = {}): string[] {
   if (Array.isArray(paths) && !paths.length) {
     if (options.allowEmpty) return [];
     throw new SyncError('Choose the source files to synchronize first.', 'configuration');
   }
-  if (!Array.isArray(paths) || paths.some(path => typeof path !== 'string' || /[\\\x00-\x1f]/.test(path) || path.split('/').some((part: string) => !part || part === '.' || part === '..') || !/\.(tex|bib|sty|cls)$/i.test(path))) {
-    throw new SyncError('Tracked files must be relative .tex, .bib, .sty or .cls paths without parent traversal.', 'configuration');
+  if (!Array.isArray(paths) || paths.some(path => typeof path !== 'string' || /[\\\x00-\x1f]/.test(path) || path.split('/').some((part: string) => !part || part === '.' || part === '..') || !isSourcePath(path))) {
+    throw new SyncError(`Tracked files must be relative ${sourceExtensionList} paths without parent traversal.`, 'configuration');
   }
   return [...new Set(paths as string[])];
 }
