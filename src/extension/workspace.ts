@@ -131,6 +131,8 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
   let standingInputs: { key: string; saved: SavedTexts } | undefined;
   // What the next summary refresh is for, and what the running one is for: shown as "Updating: …".
   let pendingCause: Cause | undefined, pendingMarked = false, refreshCause: Cause | undefined;
+  // In the press test only: refreshes wait here, before they read the files, until the test lets them go.
+  let refreshHold: Promise<void> | undefined;
   // Why the last press on Send or Send undo did not send; until the next press or summary change.
   // The notice after a press that did not send belongs to the summary it was pressed on (`undo`).
   let pressNote: { text: string; undo: boolean } | undefined, settleTimer: NodeJS.Timeout | undefined, settleAt = 0;
@@ -813,6 +815,8 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     const stale = () => { const gone = run !== standingRun || service !== s; if (gone) ended = 'superseded by a newer refresh'; return gone; };
     try {
       if (standingBusy) begin();
+      while (refreshHold) await refreshHold;
+      if (stale()) return;
       const saved = await readSaved(s.root, s.paths, true), follow = await s.state.followSelections(saved);
       if (stale()) return;
       unplacedDrafts = new Set(follow.unplaced);
@@ -1757,6 +1761,13 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     rendersForTest: () => renderLog ?? [],
     /** True once the outgoing summary reflects the current files and drafts. */
     summarySettledForTest: () => !standingBusy && !standingTimer && !sending,
+    /** Holds summary refreshes before they read the files, so Send keeps reading Refreshing…, until the returned function is called. */
+    holdRefreshForTest: () => {
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      refreshHold = hold;
+      return () => { if (refreshHold === hold) refreshHold = undefined; release(); };
+    },
     threadForTest: (id: string) => threads.find(thread => ids.get(thread) === id),
     commentingRangesForTest: commentingRanges,
     snapshot: () => ({ threadCount: threads.length, disposedInUse: threads.filter(thread => disposedThreads.has(thread)).length, highlights: highlightComments, decorations: { ...decorated }, labels: rows.map(r => r.anchor.label), panel: !!panel, sidebar: !!overview, cached, state: stateLabel(), activePath: lastSource && service ? relative(service.root, lastSource.document.uri.fsPath).replace(/\\/g, '/') : undefined, preview: prepared && { id: prepared.id, kind: prepared.kind, stale: prepared.stale, complete: prepared.complete, files: previewFiles().length, pictures: previewPictures()?.map(f => f.path) ?? [] } }),

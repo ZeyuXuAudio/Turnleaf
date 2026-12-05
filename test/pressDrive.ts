@@ -65,6 +65,8 @@ export async function run(): Promise<void> {
   const fixture = await startFixtureServer({ writable: true });
   const resultPath = process.env.TURNLEAF_SMOKE_RESULT!, port = Number(process.env.TURNLEAF_PRESS_PORT);
   let devtools: DevTools | undefined;
+  // On failure, result.json says which step was running and what the view, the output channel and the record showed.
+  let step = 'setup', diagnose = async (): Promise<Record<string, unknown>> => ({});
   try {
     assert(port > 0, 'Run through scripts/smoke.mjs --press, which opens the DevTools port');
     const folder = vscode.workspace.workspaceFolders![0];
@@ -75,8 +77,8 @@ export async function run(): Promise<void> {
     await config.update('allowWrites', true, vscode.ConfigurationTarget.WorkspaceFolder);
     const api = await vscode.extensions.getExtension<TestApi>('zeyuxu.turnleaf')!.activate();
     assert(api, 'Test API should be exposed only in an extension test host');
-    const waitFor = async (predicate: () => boolean | Promise<boolean>, label: string, ms = 10_000, step = 50) => {
-      for (const end = Date.now() + ms; Date.now() < end; await sleep(step)) if (await predicate()) return;
+    const waitFor = async (predicate: () => boolean | Promise<boolean>, label: string, ms = 10_000, every = 50) => {
+      for (const end = Date.now() + ms; Date.now() < end; await sleep(every)) if (await predicate()) return;
       assert.fail(`Timed out: ${label}`);
     };
     // A linked folder with main.tex going out: sign in, Get latest, keep the local main.tex, take Overleaf's references.bib, Apply.
@@ -92,6 +94,7 @@ export async function run(): Promise<void> {
     await vscode.commands.executeCommand('workbench.action.closeAllEditors');
     await vscode.commands.executeCommand('turnleaf.showReviewPanel');
 
+    step = 'find the panel';
     // The workbench page takes the input; the panel's webview frame shows where Send is and what the view says.
     devtools = await DevTools.open(port);
     const targets = async () => (await devtools!.send('Target.getTargets')).targetInfos as { targetId: string; type: string; url: string }[];
@@ -100,6 +103,8 @@ export async function run(): Promise<void> {
     const workbench = (await targets()).find(t => t.type === 'page' && t.url.includes('workbench.html'));
     assert(workbench, 'The workbench page is open to DevTools');
     const page = await attach(workbench.targetId);
+    // A hidden page draws no frames, and each mouse move then waits about 5 s for one (scripts/smoke.mjs keeps a covered window visible).
+    assert.equal(await devtools.evaluate(page, 'document.visibilityState'), 'visible', 'The editor window is visible to Chromium');
     let view = '';
     await waitFor(async () => {
       for (const t of (await targets()).filter(t => t.type === 'iframe' && t.url.startsWith('vscode-webview://'))) {
@@ -116,8 +121,14 @@ export async function run(): Promise<void> {
       assert(frame, 'The panel frame is in the workbench');
       return { x: frame.x + at.x, y: frame.y + at.y };
     };
-    const mouse = (type: 'mouseMoved' | 'mousePressed' | 'mouseReleased', at: { x: number; y: number }, clickCount = 1) =>
-      devtools!.send('Input.dispatchMouseEvent', { type, x: at.x, y: at.y, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount }, page);
+    let lastPoint: { x: number; y: number } | undefined;
+    const slowInput: string[] = [];
+    const mouse = async (type: 'mouseMoved' | 'mousePressed' | 'mouseReleased', at: { x: number; y: number }, clickCount = 1) => {
+      lastPoint = at;
+      const start = Date.now();
+      await devtools!.send('Input.dispatchMouseEvent', { type, x: at.x, y: at.y, button: type === 'mouseMoved' ? 'none' : 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount }, page);
+      if (Date.now() - start > 200) slowInput.push(`${step}: ${type} took ${Date.now() - start} ms (${await devtools!.evaluate(page, 'document.visibilityState')})`);
+    };
     const click = async (at: { x: number; y: number }, clickCount = 1) => { await mouse('mouseMoved', at); await mouse('mousePressed', at, clickCount); await sleep(60); await mouse('mouseReleased', at, clickCount); };
     const events = async () => ((await devtools!.evaluate(view, EVENTS)) as { type: string; detail: number; trusted: boolean; target: string }[]);
     const kinds = async () => (await events()).map(e => `${e.type} ${e.detail}`);
@@ -149,7 +160,17 @@ export async function run(): Promise<void> {
       await waitFor(async () => await sent() === before + 1, `${label}: sent`, 20_000);
     };
     const result: Record<string, unknown> = { status: 'ready', runtime: api.runtime(), browser: devtools.browser };
+    diagnose = async () => ({
+      slowInput, visibility: await devtools!.evaluate(page, '[document.visibilityState, document.hasFocus()]').catch(error => String(error)),
+      view: await state().catch(error => String(error)),
+      // What the workbench has under the last mouse position: the panel's webview frame, or something over it.
+      underPointer: lastPoint && await devtools!.evaluate(page, `(()=>{const e=document.elementFromPoint(${lastPoint.x},${lastPoint.y});return e?e.tagName+(e.id?'#'+e.id:'')+'.'+[...e.classList].join('.'):null;})()`).catch(error => String(error)),
+      events: await events().catch(error => String(error)),
+      records: (await records().catch(() => [])).slice(-16).map(({ time, event, seq, command, disabled, detail, outcome }) => ({ time, event, seq, command, disabled, detail, outcome })),
+      output: api.outputLines().slice(-30),
+    });
 
+    step = 'press that sends';
     // One press on an enabled Send sends, and the browser delivers it as a click.
     let from = (await records()).length;
     await devtools.evaluate(view, PROBE);
@@ -162,25 +183,35 @@ export async function run(): Promise<void> {
     assert.match(said(/^Send press \(panel, /)!, /— sent 1 row; verified$/);
     result.pressThatSent = true;
 
+    step = 'press during a refresh';
     // A press while Send reads Refreshing… (a disabled button): the browser sends only pointer events, and it sends nothing.
     await editAndSave(); const listed = await enabledSend('Send lists the edit'); await sleep(300);
     let remoteBefore = remote();
     from = (await records()).length; await devtools.evaluate(view, PROBE);
-    await editAndSave();
-    await waitFor(async () => { const s = (await state()).send; return !!s?.disabled && s.label === 'Refreshing…' && s.revision === listed.revision; }, 'Send reads Refreshing…', 5_000, 10);
-    const refreshing = await state();
-    assert.match(refreshing.updating ?? '', /^Updating: main\.tex (saved|changed on disk)/);
-    await click(await point(refreshing.send!));
-    await waitFor(async () => (await pressesSince(from)).some(p => outcome(p.ends)), 'The press during the refresh ended');
-    [one] = await pressesSince(from);
-    assert.deepEqual([one.press.disabled, outcome(one.ends)], [true, 'summary-refreshing']);
-    assert.deepEqual(await kinds(), ['pointerdown 0', 'pointerup 0'], 'A disabled button gets no mousedown and no click');
-    assert.equal((await state()).notice, 'Not sent: the summary was refreshing. Press Send again when it shows Send.');
-    assert.match(said(/^Send press \(panel, /)!, /— not sent: summary refreshing \(main\.tex (saved|changed on disk) [\d:]+\)$/);
+    // The refresh this save starts is held before it reads the files until the press has ended and its notice is
+    // shown, so the press lands while Send reads Refreshing… however long it takes to arrive. Unheld, the refresh
+    // ends about 300 ms after the save, and a press arriving later is sent.
+    const letRefreshGo = api.holdSummaryRefresh();
+    try {
+      await editAndSave();
+      await waitFor(async () => { const s = (await state()).send; return !!s?.disabled && s.label === 'Refreshing…' && s.revision === listed.revision; }, 'Send reads Refreshing…', 5_000, 10);
+      const refreshing = await state();
+      assert.match(refreshing.updating ?? '', /^Updating: main\.tex (saved|changed on disk)/);
+      await click(await point(refreshing.send!));
+      await waitFor(async () => (await pressesSince(from)).some(p => outcome(p.ends)), 'The press during the refresh ended');
+      [one] = await pressesSince(from);
+      assert.deepEqual([one.press.disabled, outcome(one.ends)], [true, 'summary-refreshing']);
+      assert.deepEqual(await kinds(), ['pointerdown 0', 'pointerup 0'], 'A disabled button gets no mousedown and no click');
+      const refreshNotice = 'Not sent: the summary was refreshing. Press Send again when it shows Send.';
+      await waitFor(async () => (await state()).notice === refreshNotice, `The summary says: ${refreshNotice}`, 2_000, 20);
+      assert.match(said(/^Send press \(panel, /)!, /— not sent: summary refreshing \(main\.tex (saved|changed on disk) [\d:]+\)$/);
+      assert.equal((await state()).send?.label, 'Refreshing…', 'The refresh was still running when the press ended');
+    } finally { letRefreshGo(); }
     await sendOnce('Send is enabled after the refresh');
     assert.notEqual(remote(), remoteBefore);
     result.pressDuringRefresh = true;
 
+    step = 'press just after a change';
     // A press just after the summary changed (Send still waits 650 ms) sends nothing and says so.
     await editAndSave(); const shown = await enabledSend('Send lists the next edit'); await sleep(300);
     remoteBefore = remote(); from = (await records()).length;
@@ -192,17 +223,24 @@ export async function run(): Promise<void> {
     await waitFor(async () => (await pressesSince(from)).some(p => outcome(p.ends)), 'The press just after the change ended');
     [one] = await pressesSince(from);
     assert.deepEqual([one.press.disabled, outcome(one.ends)], [true, 'too-soon-after-summary-change']);
-    assert.equal((await state()).notice, 'Not sent: the summary changed just now. Check it, then press Send again.');
+    result.pressTooSoonAfterMs = one.ends.find(line => line.event === 'press-ended')?.changedAgoMs;
+    const tooSoonNotice = 'Not sent: the summary changed just now. Check it, then press Send again.';
+    await waitFor(async () => (await state()).notice === tooSoonNotice, `The summary says: ${tooSoonNotice}`, 2_000, 20);
     assert.match(said(/^Send press \(panel, /)!, /— not sent: summary changed \d+ ms before \(main\.tex (saved|changed on disk) [\d:]+\)$/);
     assert.equal(remote(), remoteBefore, 'Nothing was sent');
     await sendOnce('Send is enabled after the wait');
     result.pressTooSoon = true;
 
+    step = 'double click';
     // A double click sends once; the second press gets no notice.
     await editAndSave(); const target = await point(await enabledSend('Send lists the edit for the double click'));
     let before = await sent(); from = (await records()).length; await devtools.evaluate(view, PROBE);
     const output = api.outputLines().length;
-    await click(target, 1); await sleep(90); await click(target, 2);
+    // One move, then both presses and releases go out together, as from a mouse that stays put: the time between the
+    // presses is the browser's (a few ms), not this host's timers, which can lag while the first press sends. A
+    // second press more than 500 ms after the first is a new press to the view, though the browser counts it as 2.
+    await mouse('mouseMoved', target);
+    await Promise.all([mouse('mousePressed', target, 1), mouse('mouseReleased', target, 1), mouse('mousePressed', target, 2), mouse('mouseReleased', target, 2)]);
     await waitFor(async () => { const p = await pressesSince(from); return p.length === 2 && p.every(x => outcome(x.ends)); }, 'Both presses of the double click ended', 20_000);
     await sleep(500);
     const [first, second] = await pressesSince(from);
@@ -214,6 +252,7 @@ export async function run(): Promise<void> {
     assert(api.outputLines().slice(output).some(line => /^Send press \(panel, .*— ignored: extra click of a double or triple click$/.test(line)), 'The extra click is in the output channel');
     result.doubleClick = true;
 
+    step = 'press held during a redraw';
     // A press held while the panel redraws: the release lands on the new button, the click is lost, and the summary says so.
     await editAndSave(); const held = await point(await enabledSend('Send lists the edit for the held press'));
     before = await sent(); from = (await records()).length; await devtools.evaluate(view, PROBE); await devtools.evaluate(view, HOLD_SEND);
@@ -229,6 +268,7 @@ export async function run(): Promise<void> {
     assert.equal(await sent(), before, 'Nothing was sent');
     result.pressLostInRedraw = true;
 
+    step = 'redraw loses the click';
     // The browser rule the view's hold relies on: an element replaced on pointerdown gets no click.
     await devtools.evaluate(view, PROBE);
     await click(await point(await devtools.evaluate(view, REDRAW_PROBE))); await sleep(200);
@@ -236,11 +276,13 @@ export async function run(): Promise<void> {
     assert.deepEqual(redraw.map(e => `${e.type} ${e.target}`), ['pointerdown #redraw-probe', 'mousedown BODY', 'pointerup #redraw-probe-new', 'mouseup #redraw-probe-new'], 'A redraw between pointerdown and pointerup loses the click');
     result.redrawLosesClick = true;
 
+    step = 'sign out';
     await vscode.commands.executeCommand('turnleaf.signOut');
     assert.equal(await api.sessionStored(), false);
-    await writeFile(resultPath, JSON.stringify({ ...result, status: 'passed' }, null, 2));
+    await writeFile(resultPath, JSON.stringify({ ...result, status: 'passed', slowInput, visibility: await devtools.evaluate(page, 'document.visibilityState') }, null, 2));
   } catch (error) {
-    await writeFile(resultPath, JSON.stringify({ status: 'failed', message: error instanceof Error ? error.message : String(error), stack: error instanceof Error ? error.stack?.split('\n').filter(line => /^\s+at /.test(line)).slice(0, 4).join('\n') : undefined }));
+    const diagnostics = await diagnose().catch(failure => ({ diagnostics: String(failure) }));
+    await writeFile(resultPath, JSON.stringify({ status: 'failed', step, message: error instanceof Error ? error.message : String(error), stack: error instanceof Error ? error.stack?.split('\n').filter(line => /^\s+at /.test(line)).slice(0, 8).join('\n') : undefined, ...diagnostics }, null, 2));
     throw error;
   } finally { devtools?.close(); await fixture.close(); }
 }

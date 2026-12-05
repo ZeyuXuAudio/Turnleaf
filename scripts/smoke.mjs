@@ -11,6 +11,10 @@ const executable = process.env.TURNLEAF_EDITOR || '/Applications/Visual Studio C
 // DevTools port, opened on a free local port for this run only.
 const press = process.argv.includes('--press');
 const tests = press ? { entry: 'test/pressDrive.ts', out: 'dist/press-test.js' } : { entry: 'test/extensionSmoke.ts', out: 'dist/smoke-test.js' };
+// A window covered by other windows is hidden to Chromium: it draws no frames, a dispatched mouse move waits about
+// 5 s for one, and a press may not arrive at all, so a press lands seconds after the test saw the state it presses
+// in, or never. The press test keeps its window visible, as it is to anyone clicking it.
+const visible = ['--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling'];
 const port = press ? await new Promise(done => { const server = createServer().listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => done(port)); }); }) : 0;
 const root = await mkdtemp(join(tmpdir(), 'turnleaf-host-'));
 const workspace = join(root, 'workspace');
@@ -30,7 +34,7 @@ delete env.ELECTRON_RUN_AS_NODE;
 delete env.VSCODE_IPC_HOOK_CLI;
 console.log(`Isolated test workspace: ${workspace}\nResults: ${resultPath}`);
 const child = spawn(executable, [workspace, '--new-window', `--user-data-dir=${join(root, 'profile')}`, `--extensions-dir=${join(root, 'extensions')}`,
-  `--extensionDevelopmentPath=${resolve('.')}`, `--extensionTestsPath=${resolve(tests.out)}`, ...(press ? [`--remote-debugging-port=${port}`] : []),
+  `--extensionDevelopmentPath=${resolve('.')}`, `--extensionTestsPath=${resolve(tests.out)}`, ...(press ? [`--remote-debugging-port=${port}`, ...visible] : []),
   '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes'], { env, stdio: ['ignore', 'ignore', 'pipe'] });
 let stderr = '';
 child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-10_000); });

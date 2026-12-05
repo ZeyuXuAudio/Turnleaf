@@ -47,6 +47,8 @@ export interface TestApi {
   reviewSnapshot(): { threadCount: number; disposedInUse: number; highlights: boolean; decorations: { comments: number; insertions: number; deletions: number; commentIcons: number }; labels: string[]; panel: boolean; sidebar: boolean; cached: boolean; state: string; activePath?: string; preview?: { id: string; kind: string; stale?: string; complete?: string; files: number } };
   /** True once the outgoing summary reflects the current files and drafts. */
   summarySettled(): boolean;
+  /** Holds summary refreshes before they read the files, so Send keeps reading Refreshing…; call the result to let them go. */
+  holdSummaryRefresh(): () => void;
   reviewThread(id: string): vscode.CommentThread | undefined;
   reviewCommentingRanges(document: vscode.TextDocument): vscode.Range[];
   reviewView(): ProjectView;
@@ -383,7 +385,7 @@ export function activate(context: vscode.ExtensionContext): TestApi | LiveProbeA
     } };
   if (probe) return { sessionStored, projects: async () => (await reader(await scope())).listProjects(), snapshot: () => probe.snapshot() };
   if (context.extensionMode === vscode.ExtensionMode.Test) return {
-    signIn, inspect, openFile: async path => (await openFile(path))!, sessionStored, refreshLocal: workspace.refresh, restoreLocal: async (startup?: boolean) => { workspace.clear(); await workspace.restoreCached({ startup }); if (startup) await workspace.checkNow(); }, reviewSnapshot: workspace.snapshot, reviewThread: workspace.threadForTest, reviewCommentingRanges: workspace.commentingRangesForTest, reviewView: workspace.viewForTest, reviewRenders: workspace.rendersForTest, summarySettled: workspace.summarySettledForTest,
+    signIn, inspect, openFile: async path => (await openFile(path))!, sessionStored, refreshLocal: workspace.refresh, restoreLocal: async (startup?: boolean) => { workspace.clear(); await workspace.restoreCached({ startup }); if (startup) await workspace.checkNow(); }, reviewSnapshot: workspace.snapshot, reviewThread: workspace.threadForTest, reviewCommentingRanges: workspace.commentingRangesForTest, reviewView: workspace.viewForTest, reviewRenders: workspace.rendersForTest, summarySettled: workspace.summarySettledForTest, holdSummaryRefresh: workspace.holdRefreshForTest,
     summaryChangedAt: workspace.summaryChangedAtForTest, answerConfirmation: workspace.answerConfirmationForTest, viewMessage: workspace.viewMessageForTest, outputLines: () => [...outputLines], actionsWritten: () => log.flushed(),
     runtime: () => ({ node: process.versions.node, editor: vscode.version, app: vscode.env.appName }),
   };
