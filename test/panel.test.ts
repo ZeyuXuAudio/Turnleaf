@@ -467,11 +467,17 @@ test('the Setup tab has a switch for comment files for AI agents and scripts', (
   assert.equal(elements(projectContent(view({ reviewFiles: false }))).find(n => n.attribs['data-command'] === 'toggleReviewFiles')!.attribs['aria-checked'], 'false');
 });
 
-test('Review appearance offers markers below the paragraph or on the commented line', () => {
-  const pressed = (value: ProjectView) => elements(projectContent(value)).filter(n => n.attribs['data-command'] === 'setCommentMarkers').map(n => [n.attribs['data-value'], n.attribs['aria-pressed']]);
-  assert.deepEqual(pressed(view({})), [['belowParagraph', 'true'], ['commentedLine', 'false']]);
-  assert.deepEqual(pressed(view({ commentMarkers: 'commentedLine' })), [['belowParagraph', 'false'], ['commentedLine', 'true']]);
-  assert.match(projectContent(view({})), /hover it to open the thread/);
+test('Review appearance offers markers in the text, below the paragraph or on the commented line', () => {
+  const segments = (value: ProjectView) => elements(projectContent(value)).filter(n => n.attribs['data-command'] === 'setCommentMarkers');
+  const pressed = (value: ProjectView) => segments(value).map(n => [n.attribs['data-value'], n.attribs['aria-pressed']]);
+  assert.deepEqual(segments(view({})).map(text), ['In the text', 'Below the paragraph', 'On the commented line']);
+  assert.deepEqual(pressed(view({})), [['inline', 'true'], ['belowParagraph', 'false'], ['commentedLine', 'false']], 'In the text is the default');
+  assert.deepEqual(pressed(view({ commentMarkers: 'belowParagraph' })), [['inline', 'false'], ['belowParagraph', 'true'], ['commentedLine', 'false']]);
+  assert.deepEqual(pressed(view({ commentMarkers: 'commentedLine' })), [['inline', 'false'], ['belowParagraph', 'false'], ['commentedLine', 'true']]);
+  assert.match(projectContent(view({})), /An icon after each comment&#39;s highlighted text|An icon after each comment's highlighted text/);
+  assert.match(projectContent(view({})), /Cmd-click it \(Ctrl-click on Windows and Linux\)/, 'Names the gesture the editor needs for an inlay hint');
+  assert.match(projectContent(view({ commentMarkers: 'belowParagraph' })), /hover it to open the thread/);
+  assert.match(projectContent(view({ commentMarkers: 'commentedLine' })), /Cursor repeats it on every wrapped row/);
 });
 
 test('Review appearance offers three ways to show suggested deletions', () => {

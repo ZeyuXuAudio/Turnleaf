@@ -7,6 +7,7 @@ import type { TestApi } from '../src/extension/extension';
 import { ProjectStore } from '../src/core/projectStore';
 import { LocalReviewFiles, ThreadFile } from '../src/core/reviewFiles';
 import { SETTLE_MS } from '../src/core/actionLog';
+import { COMMENT_GLYPH } from '../src/extension/commentIcons';
 
 export async function run(): Promise<void> {
   const fixture = await startFixtureServer({ writable: true });
@@ -160,9 +161,12 @@ export async function run(): Promise<void> {
     await vscode.commands.executeCommand('undo');
     await waitFor(() => editor.document.getText() === inspection.docs[0].text && !api.reviewSnapshot().labels.includes('deleted locally'), 'Undo deletion restores anchor');
     assert.equal(editor.document.getText(), inspection.docs[0].text); assert(!api.reviewSnapshot().labels.includes('deleted locally'));
-    // With word wrap on, a marker goes to the blank line under the commented line; without one, there is none until the comment is opened.
+    // With word wrap on and markers below the paragraph, a marker goes to the blank line under the commented line; without one, there is none until the comment is opened.
+    // The editor shows an opened thread only after the extension host's next update; closing it before then does nothing.
+    const closeThreads = async () => { await new Promise(resolve => setTimeout(resolve, 500)); await vscode.commands.executeCommand('workbench.action.collapseAllComments'); };
     const c1Line = api.reviewThread('c1')!.range.end.line, blankBelow = () => c1Line + 1 < editor.document.lineCount && !editor.document.lineAt(c1Line + 1).text.trim();
     await vscode.commands.executeCommand('turnleaf.openThread', 'legacy');
+    await vscode.commands.executeCommand('turnleaf.setCommentMarkers', { value: 'belowParagraph' });
     await vscode.workspace.getConfiguration('editor').update('wordWrap', 'on', vscode.ConfigurationTarget.Global);
     const wrapped = await vscode.window.showTextDocument(editor.document, vscode.ViewColumn.One);
     if (blankBelow()) await waitFor(() => api.reviewThread('c1')?.range.end.line === c1Line + 1, 'The marker moves to the blank line below');
@@ -178,8 +182,73 @@ export async function run(): Promise<void> {
       await waitFor(() => wrapped.document.getText() === inspection.docs[0].text && !api.reviewThread('c1'), 'Removing the blank line removes the marker again');
       await vscode.commands.executeCommand('turnleaf.openThread', 'c1');
       await waitFor(() => api.reviewThread('c1')?.range.end.line === c1Line && api.reviewThread('c1')?.collapsibleState === vscode.CommentThreadCollapsibleState.Expanded, 'Opening the comment gives it its thread on the commented line');
+      await closeThreads();
+      await waitFor(() => !api.reviewThread('c1'), 'Closing the opened comment removes its marker again');
     }
+    // In the text (the default): an icon after each highlight, which word wrap counts, and a thread only while its comment is open.
+    await vscode.workspace.getConfiguration('turnleaf', folder.uri).update('commentMarkers', undefined, vscode.ConfigurationTarget.WorkspaceFolder);
+    const commentHints = async () => (await vscode.commands.executeCommand<vscode.InlayHint[]>('vscode.executeInlayHintProvider', wrapped.document.uri, new vscode.Range(0, 0, wrapped.document.lineCount, 0)) ?? [])
+      .filter(hint => typeof hint.label !== 'string' && hint.label.some(part => part.value === COMMENT_GLYPH));
+    const waitForCommentHints = async (ready: (hints: vscode.InlayHint[]) => boolean, label: string) => {
+      for (let attempt = 0; attempt < 50 && !ready(await commentHints()); attempt++) await new Promise(resolve => setTimeout(resolve, 100));
+      const hints = await commentHints(); assert(ready(hints), `${label}: ${JSON.stringify(hints.map(hint => hint.position))}`); return hints;
+    };
+    const c1End = wrapped.document.positionAt(5);
+    await waitFor(() => !api.reviewThread('c1') && api.reviewSnapshot().decorations.commentIcons === 1, 'In the text, a closed comment has no gutter marker');
+    const [c1Hint] = await waitForCommentHints(hints => hints.length === 1 && hints[0].position.isEqual(c1End), 'The icon sits right after the commented text');
+    const icon = (c1Hint.label as vscode.InlayHintLabelPart[])[0];
+    assert.equal(icon.command?.command, 'turnleaf.openThread'); assert.deepEqual(icon.command?.arguments, ['c1', { toggle: true }]);
+    assert.match((icon.tooltip as vscode.MarkdownString).value, /Open thread/, 'The icon shows the comment\'s hover');
+    const clickIcon = () => vscode.commands.executeCommand(icon.command!.command, ...icon.command!.arguments!);
+    await clickIcon();
+    await waitFor(() => api.reviewThread('c1')?.collapsibleState === vscode.CommentThreadCollapsibleState.Expanded && api.reviewThread('c1')!.range.isEqual(new vscode.Range(c1End, c1End)), 'Clicking the icon opens the thread under it (a point at the icon)');
+    await clickIcon();
+    await waitFor(() => !api.reviewThread('c1'), 'Clicking the icon again closes the thread');
+    await clickIcon();
+    await waitFor(() => api.reviewThread('c1')?.collapsibleState === vscode.CommentThreadCollapsibleState.Expanded, 'The icon opens the thread again');
+    await closeThreads();
+    await waitFor(() => !api.reviewThread('c1'), 'Closing the thread in the editor removes its gutter marker');
+    assert(await wrapped.edit(e => e.insert(new vscode.Position(c1Line, 2), 'XY')));
+    await waitForCommentHints(hints => hints.length === 1 && hints[0].position.isEqual(c1End.translate(0, 2)), 'Typing inside the commented text keeps the icon at its end');
+    await vscode.commands.executeCommand('undo');
+    await waitForCommentHints(hints => hints.length === 1 && hints[0].position.isEqual(c1End), 'Undo moves the icon back');
+    await Promise.all([clickIcon(), clickIcon()]);
+    await waitFor(() => !api.reviewThread('c1'), 'Two quick clicks open and close the thread in turn');
+    // Two comments on one line get two icons; opening one closes the other's thread.
+    await vscode.commands.executeCommand('turnleaf.toggleReviewFilter', { value: 'resolved' });
+    const both = await waitForCommentHints(hints => hints.length === 2 && hints.every(hint => hint.position.line === c1Line), 'Each comment on the line has its own icon');
+    assert.deepEqual(both.map(hint => ((hint.label as vscode.InlayHintLabelPart[])[0].command?.arguments ?? [])[0]).sort(), ['c1', 'c2']);
+    await clickIcon();
+    await waitFor(() => !!api.reviewThread('c1') && !api.reviewThread('c2'), 'Only the opened comment has a thread');
+    await vscode.commands.executeCommand('turnleaf.openThread', 'c2');
+    await waitFor(() => !api.reviewThread('c1') && api.reviewThread('c2')?.collapsibleState === vscode.CommentThreadCollapsibleState.Expanded, 'Opening another comment drops the first one\'s thread');
+    await vscode.commands.executeCommand('turnleaf.toggleReviewFilter', { value: 'resolved' });
+    await waitForCommentHints(hints => hints.length === 1, 'The resolved comment\'s icon goes with its chip');
+    await waitFor(() => !api.reviewThread('c2'), 'and so does its thread');
+    // Highlights off: no icons, and markers follow the below-the-paragraph rule (no blank line under c1, so on the commented line).
+    await vscode.commands.executeCommand('turnleaf.toggleHighlights');
+    await waitForCommentHints(hints => hints.length === 0, 'Highlights off shows no icons');
+    await waitFor(() => api.reviewThread('c1')?.range.end.line === c1Line, 'Without its icon, the comment gets its gutter marker back');
+    await vscode.commands.executeCommand('turnleaf.toggleHighlights');
+    await waitForCommentHints(hints => hints.length === 1, 'Highlights on gives the icon back');
+    await waitFor(() => !api.reviewThread('c1'), 'and drops the gutter marker');
+    // Inlay hints off: a mark after the highlight stands for the comment, and cannot be clicked.
+    await vscode.workspace.getConfiguration('editor').update('inlayHints.enabled', 'off', vscode.ConfigurationTarget.Global);
+    await waitForCommentHints(hints => hints.length === 0, 'Inlay hints off add no comment icons');
+    await waitFor(() => api.reviewSnapshot().decorations.commentIcons === 1 && !api.reviewThread('c1'), 'The mark after the highlight stands for the comment');
+    await vscode.workspace.getConfiguration('editor').update('inlayHints.enabled', undefined, vscode.ConfigurationTarget.Global);
+    await waitForCommentHints(hints => hints.length === 1, 'The icon comes back with inlay hints');
+    // An icon the editor would cut for the line's inlay hint length limit becomes the mark too.
+    await vscode.workspace.getConfiguration('editor').update('inlayHints.maximumLength', 1, vscode.ConfigurationTarget.Global);
+    await waitForCommentHints(hints => hints.length === 0, 'No room for the icon on its line');
+    assert.equal(api.reviewSnapshot().decorations.commentIcons, 1, 'The mark stands for it');
+    await vscode.workspace.getConfiguration('editor').update('inlayHints.maximumLength', undefined, vscode.ConfigurationTarget.Global);
+    await waitForCommentHints(hints => hints.length === 1, 'The icon comes back with room for it');
+    await vscode.commands.executeCommand('turnleaf.setCommentMarkers', { value: 'inline' });
+    assert.equal(vscode.workspace.getConfiguration('turnleaf', folder.uri).inspect('commentMarkers')?.workspaceFolderValue, 'inline', 'The panel segment writes the setting for the folder');
+    await vscode.workspace.getConfiguration('turnleaf', folder.uri).update('commentMarkers', undefined, vscode.ConfigurationTarget.WorkspaceFolder);
     await vscode.workspace.getConfiguration('editor').update('wordWrap', undefined, vscode.ConfigurationTarget.Global);
+    await waitForCommentHints(hints => hints.length === 0, 'With word wrap off, comment markers stay in the gutter');
     await waitFor(() => api.reviewThread('c1')?.range.end.line === c1Line, 'With word wrap off the marker is on the commented line');
     editor = await vscode.window.showTextDocument(editor.document, { viewColumn: vscode.ViewColumn.One, preserveFocus: false, preview: false });
     await vscode.window.showTextDocument(vscode.Uri.joinPath(folder.uri, 'references.bib'), { viewColumn: vscode.ViewColumn.Two });
@@ -493,7 +562,7 @@ export async function run(): Promise<void> {
     assert.equal(api.reviewSnapshot().disposedInUse, 0, 'No disposed thread stays in use'); assert.equal(api.reviewSnapshot().threadCount, threadsBefore);
     // Highlights off hides comment and suggestion decorations and closes open comment windows; the switch remembers its state.
     assert.equal(api.reviewSnapshot().highlights, false);
-    assert.deepEqual(api.reviewSnapshot().decorations, { comments: 0, insertions: 0, deletions: 0 }, 'Highlights off clears comment and suggestion decorations');
+    assert.deepEqual(api.reviewSnapshot().decorations, { comments: 0, insertions: 0, deletions: 0, commentIcons: 0 }, 'Highlights off clears comment and suggestion decorations');
     assert.equal(api.reviewThread('c1')?.collapsibleState, vscode.CommentThreadCollapsibleState.Collapsed);
     await vscode.commands.executeCommand('turnleaf.toggleHighlights'); assert.equal(api.reviewSnapshot().highlights, true);
     const defaultDecorations = api.reviewSnapshot().decorations;

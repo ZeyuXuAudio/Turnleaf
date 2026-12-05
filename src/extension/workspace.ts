@@ -26,6 +26,7 @@ import { markerStyle } from './markerStyle';
 import { historyPage, threadText } from './history';
 import { shortDateTime } from './format';
 import { DeletionDisplay, deletionDisplay, deletionDisplays, deletionPreview, drawnDeletionDisplay, struckThrough } from './deletionDisplay';
+import { COMMENT_GLYPH, CommentMarkers, commentIconOffset, commentIcons, commentMarkerChoices, commentMarkers, drawnCommentIcon, iconFits, inlayHintLength } from './commentIcons';
 import { LocalReviewFiles } from '../core/reviewFiles';
 import { FRESHNESS, LOCAL_APPLIED, REVIEW_FILES_IMPORTED, SENT_VERIFIED, UNDO_SENT_VERIFIED, commentNote, diffSides, diffTabTitle, diffTitle, stateLabel as syncStateLabel, statusText } from './syncText';
 
@@ -67,8 +68,11 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
   // that faces the deletion. A box shadow takes no room, so word wrap is unchanged.
   const pointMark = (side: 'left' | 'right') => vscode.window.createTextEditorDecorationType({ backgroundColor: new vscode.ThemeColor('turnleaf.removedTextBackground'), textDecoration: `none; box-shadow: inset ${side === 'left' ? '' : '-'}2px 0 0 var(--vscode-turnleaf-removedForeground)`, overviewRulerColor: new vscode.ThemeColor('turnleaf.removedForeground'), overviewRulerLane: vscode.OverviewRulerLane.Right });
   const deletionAfter = pointMark('left'), deletionBefore = pointMark('right');
-  // `inlayHint` deletion display: the hints the provider returns, per document, from the last draw.
-  const deletionHints = new Map<string, vscode.InlayHint[]>(), deletionHintsChanged = new vscode.EventEmitter<void>();
+  // With comment markers in the text and inlay hints off: a mark after the highlight, which cannot be clicked.
+  const commentMark = vscode.window.createTextEditorDecorationType({ after: { contentText: COMMENT_GLYPH, margin: '0 0 0 0.15em' } });
+  // The hints the provider returns, per document, from the last draw: suggested deletions
+  // (`inlayHint` deletion display) and comment icons (comment markers in the text).
+  const inlayHints = new Map<string, vscode.InlayHint[]>(), inlayHintsChanged = new vscode.EventEmitter<void>();
   const previewColors = new ReviewDiffDecorations();
   const markers = markerStyle(context);
   const ids = new WeakMap<vscode.CommentThread, string>();
@@ -84,8 +88,13 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
   let reviewFilesError = '', reviewFilesTimer: NodeJS.Timeout | undefined;
   let threads: vscode.CommentThread[] = [], panel: vscode.WebviewPanel | undefined, debounce: NodeJS.Timeout | undefined, pendingDraw: Promise<void> | undefined, drawAgain = false;
   let commentingRangeKey = '';
-  // The one comment without a marker that has been opened, so it has its thread.
+  // The comment opened last, so it has its thread even without a marker of its own (no blank line
+  // below, comment markers in the text, or hidden by the Review chips). Cleared when its thread is
+  // closed, so it does not keep a marker after that.
   let revealedThread: string | undefined;
+  // The editor tells the extension that its user closed a thread only by changing the thread's
+  // `collapsibleState` (no event), so the opened thread is checked while it is open.
+  let revealedWatch: NodeJS.Timeout | undefined, revealedSeenOpen = false;
   const commentingRanges = (document: vscode.TextDocument): vscode.Range[] => [...new Set(threads
     .filter(thread => thread.uri.toString() === document.uri.toString())
     .map(thread => thread.range.end.line))].sort((a, b) => a - b)
@@ -110,7 +119,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
   // reset that the settings change causes keeps the sign-in and starts `checking`.
   let checking = false, reselecting = false;
   let selectedThread: string | undefined, selectedDiff: string | undefined, highlightComments = context.workspaceState.get<boolean>('turnleaf.highlightComments', true);
-  let decorated = { comments: 0, insertions: 0, deletions: 0 };
+  let decorated = { comments: 0, insertions: 0, deletions: 0, commentIcons: 0 };
   const resolutionPaths = new Map<string, vscode.Uri>(), conflictNotes = new Map<string, string>();
   // Suggestions, positioned in the local text by the last draw.
   let suggestionRows: SuggestionRow[] = [];
@@ -223,13 +232,28 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     cache = { schema: 1, anchors: {} }; reviews = {}; author = undefined; session = keep ? 'valid' : 'unknown'; configurationVersion++;
     projectData = { schema: 2, anchors: {}, reviews: {}, pending: [] };
     threads.splice(0).forEach(dropThread); updateCommentingRanges(); prepared = undefined; resolutionPaths.clear(); closeLive();
-    selectedThread = undefined; selectedDiff = undefined; revealedThread = undefined; decorated = { comments: 0, insertions: 0, deletions: 0 }; previewColors.clear(); deletionHints.clear(); deletionHintsChanged.fire();
+    selectedThread = undefined; selectedDiff = undefined; setRevealed(undefined); decorated = { comments: 0, insertions: 0, deletions: 0, commentIcons: 0 }; previewColors.clear(); inlayHints.clear(); inlayHintsChanged.fire();
     standing = undefined; undoing = undefined; standingInputs = undefined; standingRun++; standingBusy = false; clearTimeout(standingTimer); standingTimer = undefined; lastSent = undefined; lastReport = undefined;
     pendingCause = undefined; pendingMarked = false; refreshCause = undefined; pressNote = undefined; clearTimeout(settleTimer); settleTimer = undefined;
     poller.configure(0);
     checkedAt = undefined; freshness = FRESHNESS.unchecked; renderPanel();
     if (debounce) clearTimeout(debounce);
-    for (const e of vscode.window.visibleTextEditors) for (const type of [highlight, insertion, marker, deletionAfter, deletionBefore]) e.setDecorations(type, []);
+    for (const e of vscode.window.visibleTextEditors) for (const type of [highlight, insertion, marker, deletionAfter, deletionBefore, commentMark]) e.setDecorations(type, []);
+  }
+  // `id`: the comment just opened; undefined when the opened one was closed or no longer applies.
+  function setRevealed(id: string | undefined) {
+    revealedThread = id; revealedSeenOpen = false;
+    clearInterval(revealedWatch); revealedWatch = undefined;
+    if (id) revealedWatch = setInterval(watchRevealed, 300);
+  }
+  function watchRevealed() {
+    if (disposed || !revealedThread) { setRevealed(undefined); return; }
+    const thread = threads.find(t => ids.get(t) === revealedThread);
+    // Gone after it was seen open (its comment was deleted or moved out of view): nothing to keep.
+    if (!thread) { if (revealedSeenOpen) setRevealed(undefined); return; }
+    if (thread.collapsibleState === vscode.CommentThreadCollapsibleState.Expanded) { revealedSeenOpen = true; return; }
+    // Closed after it was seen open: drop the thread it had only for being open.
+    if (revealedSeenOpen) { setRevealed(undefined); void draw().catch(error => host.output.appendLine(safeError(error))); }
   }
   async function texts(): Promise<Record<string, string>> {
     const s = service!, values: Record<string, string> = {};
@@ -381,14 +405,17 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
         ids.set(thread, row.thread.id); nextThreads.push(thread);
         threadViews.set(thread, { row, status: local, documentVersion: doc.version, marker });
       }
+      // Superseded while opening a file for a comment without a marker: publish nothing.
+      if (s !== service || i !== inspection) { nextThreads.filter(t => !threads.includes(t)).forEach(dropThread); return; }
       previousThreads.forEach(dropThread); threads = nextThreads; updateCommentingRanges();
-      const nextDecorated = { comments: 0, insertions: 0, deletions: 0 };
-      deletionHints.clear();
+      const nextDecorated = { comments: 0, insertions: 0, deletions: 0, commentIcons: 0 };
+      inlayHints.clear();
       for (const editor of vscode.window.visibleTextEditors) {
         const path = relative(s.root, editor.document.uri.fsPath).replace(/\\/g, '/'), map = mappings.get(path);
         const selected = rows.filter(r => r.path === path && threadVisible(r));
-        const options: vscode.DecorationOptions[] = [], markers: vscode.DecorationOptions[] = [], afterPoint: vscode.DecorationOptions[] = [], beforePoint: vscode.DecorationOptions[] = [], hints: vscode.InlayHint[] = [];
-        const display = drawnDeletionDisplay(deletionDisplaySetting(), vscode.workspace.getConfiguration('editor', editor.document).get('inlayHints.enabled'));
+        const options: vscode.DecorationOptions[] = [], markers: vscode.DecorationOptions[] = [], afterPoint: vscode.DecorationOptions[] = [], beforePoint: vscode.DecorationOptions[] = [], hints: vscode.InlayHint[] = [], iconHints: vscode.InlayHint[] = [], marks: vscode.DecorationOptions[] = [];
+        const inlayHintsEnabled = vscode.workspace.getConfiguration('editor', editor.document).get('inlayHints.enabled');
+        const display = drawnDeletionDisplay(deletionDisplaySetting(), inlayHintsEnabled);
         for (const row of selected) {
           if (!highlightComments) continue;
           for (const r of row.anchor.ranges.filter(r => r.length > 0)) options.push({ range: new vscode.Range(editor.document.positionAt(r.pos), editor.document.positionAt(r.pos + r.length)), hoverMessage: hover(row) });
@@ -417,12 +444,28 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
           // Like Overleaf: the suggested deletion stays readable, struck through.
           else markers.push({ range: new vscode.Range(point, point), hoverMessage: md, renderOptions: { before: { contentText: deletionPreview(c.text), textDecoration: 'line-through', color: new vscode.ThemeColor('turnleaf.removedForeground'), backgroundColor: new vscode.ThemeColor('turnleaf.removedTextBackground') } } });
         }
+        // Comment markers in the text: an icon right after each highlight, on whatever wrapped
+        // row that falls. Cmd-click (Ctrl-click) opens or closes the thread under it. An icon the
+        // editor would cut for the line's inlay hint length limit becomes a mark instead.
+        const icons = wrappedMarkers(editor.document) === 'inline' ? commentIcons(rows.filter(r => r.path === path), highlightComments, threadVisible).sort((a, b) => a.offset - b.offset) : [];
+        const iconStyle = drawnCommentIcon(inlayHintsEnabled), maximumLength = vscode.workspace.getConfiguration('editor', editor.document).get('inlayHints.maximumLength');
+        for (const { row, offset } of icons) {
+          const at = editor.document.positionAt(offset);
+          const before = [...hints, ...iconHints].filter(h => h.position.line === at.line && !h.position.isAfter(at)).reduce((n, h) => n + inlayHintLength(h), 0);
+          if (iconStyle === 'mark' || !iconFits(before, maximumLength)) { marks.push({ range: new vscode.Range(editor.document.positionAt(offset - 1), at), hoverMessage: hover(row) }); continue; }
+          const part = new vscode.InlayHintLabelPart(COMMENT_GLYPH);
+          part.tooltip = hover(row);
+          part.command = { title: 'Open or close the thread', command: 'turnleaf.openThread', arguments: [row.thread.id, { toggle: true }] };
+          const hint = new vscode.InlayHint(at, [part]); hint.paddingLeft = true;
+          iconHints.push(hint);
+        }
+        nextDecorated.commentIcons += icons.length; editor.setDecorations(commentMark, marks);
         nextDecorated.comments += options.length; nextDecorated.insertions += inserts.length; nextDecorated.deletions += markers.length + afterPoint.length + beforePoint.length + hints.length;
         editor.setDecorations(highlight, options); editor.setDecorations(insertion, inserts); editor.setDecorations(marker, markers);
         editor.setDecorations(deletionAfter, afterPoint); editor.setDecorations(deletionBefore, beforePoint);
-        if (hints.length) deletionHints.set(editor.document.uri.toString(), hints);
+        if (hints.length || iconHints.length) inlayHints.set(editor.document.uri.toString(), [...hints, ...iconHints]);
       }
-      decorated = nextDecorated; deletionHintsChanged.fire();
+      decorated = nextDecorated; inlayHintsChanged.fire();
       followEditor(vscode.window.activeTextEditor); paintStatus();
     } catch (error) { if (s === service && i === inspection) throw error; }
   }
@@ -432,13 +475,21 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     return new vscode.Range(doc.positionAt(r?.pos ?? 0), doc.positionAt((r?.pos ?? 0) + (r?.length ?? 0)));
   }
   // Cursor draws a thread's marker on every wrapped row of the line where its range ends.
-  // Below the paragraph: the range ends on the blank line after the commented line. When
-  // there is none, the comment has no marker until opened; its highlight shows it.
+  // In the text: an icon after the highlight stands for the comment, and the comment has a
+  // thread only while it is open. Below the paragraph: the range ends on the blank line after
+  // the commented line. When there is none, the comment has no marker until opened; its
+  // highlight shows it. With word wrap off, markers stay on the commented line.
   const deletionDisplaySetting = () => deletionDisplay(config().get('deletionDisplay'));
-  const markersBelow = (doc: vscode.TextDocument) => config().get<string>('commentMarkers', 'belowParagraph') === 'belowParagraph' && vscode.workspace.getConfiguration('editor', doc).get<string>('wordWrap', 'off') !== 'off';
+  const commentMarkerSetting = () => commentMarkers(config().get('commentMarkers'));
+  const wrappedMarkers = (doc: vscode.TextDocument): CommentMarkers => vscode.workspace.getConfiguration('editor', doc).get<string>('wordWrap', 'off') !== 'off' ? commentMarkerSetting() : 'commentedLine';
   function markerRange(row: ReviewRow, doc: vscode.TextDocument): vscode.Range | undefined {
-    const range = rowRange(row, doc);
-    if (!markersBelow(doc) || !row.line || textGone(row.anchor.label)) return range;
+    const range = rowRange(row, doc), where = wrappedMarkers(doc);
+    if (where === 'commentedLine' || !row.line || textGone(row.anchor.label)) return range;
+    // The open comment's thread is a point at its icon: the editor opens the box under the
+    // wrapped row of a single-line range's middle, so a longer range would open it higher up.
+    const icon = highlightComments ? commentIconOffset(row) : undefined;
+    if (where === 'inline' && icon !== undefined) { const at = doc.positionAt(icon); return revealedThread === row.thread.id ? new vscode.Range(at, at) : undefined; }
+    // In the text without an icon (Highlights off): as below the paragraph.
     const next = range.end.line + 1;
     if (next < doc.lineCount && !doc.lineAt(next).text.trim()) return new vscode.Range(range.start, new vscode.Position(next, 0));
     // No blank line: the highlight stands for the comment, so without one the marker stays.
@@ -493,19 +544,36 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     const choice = await vscode.window.showQuickPick(rows.map(row => ({ label: `${row.path}:${row.line || '?'} · ${row.thread.messages[0]?.author ?? row.thread.id}`, description: anchorLabel(row.anchor.label), detail: row.thread.messages[0]?.text, row })), { title: 'Choose an Overleaf thread' });
     return choice?.row;
   }
-  async function openThread(argument?: string | vscode.CommentThread | { value?: unknown }) {
+  // `toggle`: from a comment's icon in the text, which closes its thread when it is open.
+  async function openThread(argument?: string | vscode.CommentThread | { value?: unknown }, options?: { toggle?: boolean }) {
     const row = await pick(argument); if (!row) return;
+    const open = threads.find(t => ids.get(t) === row.thread.id);
+    if (options?.toggle && open && open.collapsibleState === vscode.CommentThreadCollapsibleState.Expanded) {
+      open.collapsibleState = vscode.CommentThreadCollapsibleState.Collapsed;
+      if (revealedThread === row.thread.id) { setRevealed(undefined); await draw(); }
+      return;
+    }
     selectedThread = row.thread.id;
     const uri = vscode.Uri.joinPath(vscode.Uri.file(service!.root), row.path);
-    const visible = vscode.window.visibleTextEditors.find(e => e.document.uri.toString() === uri.toString());
+    // The editor the click came from, when it shows the file; another split otherwise.
+    const active = vscode.window.activeTextEditor, visible = active?.document.uri.toString() === uri.toString() ? active : vscode.window.visibleTextEditors.find(e => e.document.uri.toString() === uri.toString());
     const editor = await vscode.window.showTextDocument(uri, { viewColumn: visible?.viewColumn ?? lastSource?.viewColumn ?? vscode.ViewColumn.Active, preserveFocus: false });
     const range = rowRange(row, editor.document); editor.selection = new vscode.Selection(range.start, range.end); editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
-    // A comment without a marker gets its thread while it is the one opened.
-    // It keeps it while it stays the last one opened, so typing on its blank line does not close it.
-    const missing = !threads.some(t => ids.get(t) === row.thread.id); revealedThread = row.thread.id;
+    // A comment without a marker gets its thread while it is the one opened. It keeps it until
+    // its thread is closed or another comment is opened, so typing on its blank line does not close it.
+    const missing = !threads.some(t => ids.get(t) === row.thread.id); setRevealed(row.thread.id);
     if (missing) await draw();
-    const thread = threads.find(t => ids.get(t) === row.thread.id); if (thread) thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+    const thread = threads.find(t => ids.get(t) === row.thread.id);
+    // Seen open from here on, so closing it at once still drops it.
+    if (thread) { thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded; if (revealedThread === row.thread.id) revealedSeenOpen = true; }
     await draw();
+    // Hidden by the author filter or in an unreadable file: no thread to keep open.
+    if (revealedThread === row.thread.id && !threads.some(t => ids.get(t) === row.thread.id)) setRevealed(undefined);
+  }
+  // One opening at a time, in the order asked, so a quick second click sees the first one's result.
+  let opening: Promise<unknown> = Promise.resolve();
+  function openThreadInOrder(...args: Parameters<typeof openThread>): Promise<void> {
+    const run = opening.then(() => openThread(...args)); opening = run.catch(() => undefined); return run;
   }
   async function previewLocal(i: Inspection) {
     for (const d of i.docs) await vscode.commands.executeCommand('vscode.diff', host.text(d.path, d.text), vscode.Uri.joinPath(vscode.Uri.file(service!.root), d.path), `Overleaf ↔ local: ${d.path}`);
@@ -1012,7 +1080,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
       version: context.extension.packageJSON.version, suggestionRows: suggestionRows.filter(s => allComments || s.path === path),
       outgoing: outgoingView(), undo: undoView(), undoLatest: lastSent && note === lastSent.note && !undoing && !p ? lastSent.id : undefined,
       detail: panel ? threadDetail(rows.find(r => r.thread.id === selectedThread)) : undefined,
-      openComments: rows.filter(r => !r.thread.resolved).length, suggestions: inspection?.docs.reduce((n, d) => n + d.changes.length, 0) ?? 0, selectedThread, highlightComments, outlineMarkers: markers.enabled(), userId: inspection?.userId, reviewFilter, reviewFiles: reviewFilesOn(), commentMarkers: config().get<string>('commentMarkers', 'belowParagraph') === 'commentedLine' ? 'commentedLine' : 'belowParagraph', deletionDisplay: deletionDisplaySetting(),
+      openComments: rows.filter(r => !r.thread.resolved).length, suggestions: inspection?.docs.reduce((n, d) => n + d.changes.length, 0) ?? 0, selectedThread, highlightComments, outlineMarkers: markers.enabled(), userId: inspection?.userId, reviewFilter, reviewFiles: reviewFilesOn(), commentMarkers: commentMarkerSetting(), deletionDisplay: deletionDisplaySetting(),
       preview: p && { id: p.id, stale: p.stale, complete: p.complete, files: previewFiles(p), pictures: previewPictures(p), comments: p.plan.comments, selectedPath: selectedDiff } };
   }
   const unsavedNames = () => service ? dirtyTracked(service).map(d => isReviewFile(service!, d.uri) ? 'comment JSON' : relative(service!.root, d.uri.fsPath).replace(/\\/g, '/')) : [];
@@ -1160,7 +1228,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
   register('refreshComments', refresh, 'window'); register('pull', pull);
   // The former review commands open the summary, where Send is.
   const revealSummary = async () => { await setup(); if (!inspection) await restoreCached(); await status(); await showOverview(); };
-  register('push', revealSummary, 'quiet'); register('pushDryRun', revealSummary, 'quiet'); register('openThread', openThread, 'quiet');
+  register('push', revealSummary, 'quiet'); register('pushDryRun', revealSummary, 'quiet'); register('openThread', openThreadInOrder, 'quiet');
   register('openSuggestion', async arg => {
     const s = await setup(), pos = Number(arg?.value);
     if (typeof arg?.path !== 'string' || !s.paths.includes(arg.path) || !Number.isSafeInteger(pos) || pos < 0) return;
@@ -1193,12 +1261,12 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     reviewFilter = { ...reviewFilter, [kind]: !reviewFilter[kind] }; await context.workspaceState.update('turnleaf.reviewFilter', reviewFilter);
     if (revealedThread) {
       const row = rows.find(r => r.thread.id === revealedThread), pending = projectData.pending.some(draft => draft.threadId === revealedThread);
-      if (!row || !matchesThreadFilter(row.thread.resolved, pending, reviewFilter)) revealedThread = undefined;
+      if (!row || !matchesThreadFilter(row.thread.resolved, pending, reviewFilter)) setRevealed(undefined);
     }
     await draw(); renderPanel();
   }, 'quiet');
   register('setCommentMarkers', async arg => {
-    if (!['belowParagraph', 'commentedLine'].includes(arg?.value)) return;
+    if (!commentMarkerChoices.includes(arg?.value)) return;
     const scope = await host.scope();
     await vscode.workspace.getConfiguration('turnleaf', scope.folder.uri).update('commentMarkers', arg.value, vscode.ConfigurationTarget.WorkspaceFolder);
   }, 'quiet');
@@ -1529,7 +1597,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     if (text === undefined) return;
     const threadId = randomUUID().replaceAll('-', '').slice(0, 24);
     await s.state.queue({ id: randomUUID(), kind: 'createThread', ...selection, threadId, text, created: new Date().toISOString() });
-    await reloadDrafts(undefined, 'new comment queued'); await openThread(threadId);
+    await reloadDrafts(undefined, 'new comment queued'); await openThreadInOrder(threadId);
   });
   register('reattachDraft', async arg => {
     await ensure(); const s = service!, data = await s.state.read();
@@ -1542,7 +1610,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     if (selection.path !== draft.path || selection.docId !== draft.docId) throw new SyncError(`Select the new comment range in ${draft.path}.`, 'configuration');
     if (fingerprint((await s.state.read()).pending.find(item => item.id === draft.id)) !== fingerprint(draft)) throw new SyncError('This pending comment changed. Select it again.', 'stale');
     await s.state.queue({ ...draft, anchor: selection.anchor }); unplacedDrafts.delete(draft.id);
-    await reloadDrafts(undefined, 'comment selection updated'); await openThread(draft.threadId);
+    await reloadDrafts(undefined, 'comment selection updated'); await openThreadInOrder(draft.threadId);
   });
   register('discardDraft', async arg => {
     const s = await setup(), data = await s.state.read();
@@ -1614,8 +1682,8 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     if (s.state.syncPictures() && (isPicture(path) && !path.startsWith('.turnleaf/') || /^\.turnleaf\/projects\/[0-9a-f]+\/pictures\.json$/.test(path))) scheduleStanding(true, { label: path.startsWith('.turnleaf/') ? 'picture selection changed' : `${path} changed on disk`, at: Date.now() });
     if (path === '.turnleaf/review-state.json') void s.state.reviews().then(value => { if (service === s) { reviews = value; scheduleDraw(); } }).catch(error => host.output.appendLine(safeError(error)));
   };
-  context.subscriptions.push(controller, highlight, insertion, marker, deletionAfter, deletionBefore, deletionHintsChanged, previewColors, poller,
-    vscode.languages.registerInlayHintsProvider({ scheme: 'file' }, { onDidChangeInlayHints: deletionHintsChanged.event, provideInlayHints: (doc, range) => (deletionHints.get(doc.uri.toString()) ?? []).filter(hint => range.contains(hint.position)) }), { dispose() { disposed = true; clear(); presses.dispose(); panel?.dispose(); } },
+  context.subscriptions.push(controller, highlight, insertion, marker, deletionAfter, deletionBefore, commentMark, inlayHintsChanged, previewColors, poller,
+    vscode.languages.registerInlayHintsProvider({ scheme: 'file' }, { onDidChangeInlayHints: inlayHintsChanged.event, provideInlayHints: (doc, range) => (inlayHints.get(doc.uri.toString()) ?? []).filter(hint => range.contains(hint.position)) }), { dispose() { disposed = true; clear(); presses.dispose(); panel?.dispose(); } },
     watcher, watcher.onDidChange(changedFile), watcher.onDidCreate(changedFile), watcher.onDidDelete(changedFile),
     vscode.workspace.onDidChangeTextDocument(event => {
       if (service && isReviewFile(service, event.document.uri)) {
@@ -1660,7 +1728,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('turnleaf.allowWrites')) { invalidateReview(writes() ? 'Sending was switched on.' : 'Sending was switched off.'); void draw(); paintStatus(); }
       if (e.affectsConfiguration('turnleaf.remoteCheckInterval')) { scheduleCheck(); renderPanel(); }
-      if (e.affectsConfiguration('turnleaf.commentMarkers') || e.affectsConfiguration('editor.wordWrap') || e.affectsConfiguration('turnleaf.deletionDisplay') || e.affectsConfiguration('editor.inlayHints.enabled')) { void draw().catch(error => host.output.appendLine(safeError(error))); renderPanel(); }
+      if (e.affectsConfiguration('turnleaf.commentMarkers') || e.affectsConfiguration('editor.wordWrap') || e.affectsConfiguration('turnleaf.deletionDisplay') || e.affectsConfiguration('editor.inlayHints.enabled') || e.affectsConfiguration('editor.inlayHints.maximumLength')) { void draw().catch(error => host.output.appendLine(safeError(error))); renderPanel(); }
       if (e.affectsConfiguration('turnleaf.localReviewFiles')) { if (service) scheduleReviewFiles(service); renderPanel(); }
       if (e.affectsConfiguration('turnleaf.sendCheck')) { renderPanel(); void confirmFastSend(); }
       if (e.affectsConfiguration('turnleaf.liveUpdates')) { closeLive(); scheduleCheck(); if (liveEnabled()) poller.soon(500); renderPanel(); }

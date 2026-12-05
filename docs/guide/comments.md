@@ -23,27 +23,41 @@ Click a card to select it and open its thread in the editor. The selected card h
 
 ## Markers and highlights in the editor
 
-Each comment matching the active chips (**Open**, **Resolved**, **Going out**) has a marker in the gutter, with distinct markers for open, resolved and new comments. Click a marker to open the thread; click it again to close it. Commented text is highlighted with a light background and underline while **Highlights** is on; opening a hidden thread from **Show in editor** still reveals it in the editor. Highlights and markers follow your typing; nothing is sent to Overleaf while you type.
+Each comment matching the active chips (**Open**, **Resolved**, **Going out**) has a marker in the gutter, with distinct markers for open, resolved and new comments, unless word wrap is on and the marker is in the text (see below). Click a marker to open the thread; click it again to close it. Commented text is highlighted with a light background and underline while **Highlights** is on; opening a hidden thread from **Show in editor** still reveals it in the editor. Highlights and markers follow your typing; nothing is sent to Overleaf while you type.
 
 Hover over commented text to see the first message, the date and the number of replies, with **Open thread**, **Reply** and **Resolve on send** (or **Reopen on send**) links.
 
 ### Where markers go with word wrap on
 
-Cursor draws a gutter marker on every wrapped row of its line, which crowds long paragraphs. So with word wrap on, Turnleaf by default puts markers **below the paragraph**:
+Cursor draws a gutter marker on every wrapped row of its line, which crowds long paragraphs. So with word wrap on, Turnleaf by default puts markers **in the text**:
+
+- A small 💬 icon follows the end of each comment's highlighted text. Word wrap counts its width, so it hides no text. Two comments on one line get two icons, each after its own text, and an icon stays at the end of its text while you type inside it.
+- A comment with an icon has no gutter marker. Cmd-click the icon (Ctrl-click on Windows and Linux) to open the thread under it; its marker shows while the thread is open. Cmd-click (Ctrl-click) the icon again, or close the thread, and the marker goes away. Opening another comment from its icon, its hover or the sidebar closes the first one.
+- Hover the icon (or the highlighted text) to see the comment, with **Open thread**, **Reply** and **Resolve on send**; **Open thread** works with a plain click. The editor runs an inlay hint's command only on Cmd-click (Ctrl-click), or on Option-click (Alt-click) when `editor.multiCursorModifier` is `ctrlCmd`, and its hover names the gesture.
+- Icons follow the active chips and the **Highlights** switch. With **Highlights** off there are no icons, and markers go below the paragraph (see below).
+- A comment whose text was deleted has no highlight and no icon; its marker stays on the commented line.
+- A closed comment with an icon has no editor thread, so it is not listed in the editor's own **Comments** view; the Turnleaf **Review** list shows every comment.
+- Closing a thread drops it, with a reply you typed but did not submit. Submit the reply first (it waits for Send), or copy it.
+
+The icon is an inlay hint, and inlay hints show only plain text, not the editor's comment icon, so it is the speech balloon character 💬. It uses your inlay hint colors and font size. Where `editor.inlayHints.enabled` hides inlay hints, a 💬 mark after the highlighted text stands for the comment instead; it cannot be clicked, so open the thread with **Open thread** in the hover or from the sidebar. The same mark replaces an icon the editor would cut off: it shows at most `editor.inlayHints.maximumLength` characters of inlay hints per line (43 by default), which a long suggested deletion shown as an inlay hint can use up.
+
+Turnleaf notices a closed thread by checking the opened thread's state a few times a second, because the editor reports closing only through that state. VS Code 1.149 and Cursor 3.32 report it; an editor that does not keeps the marker until you Cmd-click (Ctrl-click) the icon again or open another comment.
+
+Choose **Below the paragraph** in **Setup → Project setup → Review appearance** to put markers in the gutter under the paragraph instead:
 
 - The marker goes on the blank line under the commented line.
-- Without a blank line there, and with **Highlights** on, there is no marker. The highlighted text shows the comment, and **Open thread** in its hover (or the sidebar) opens it; the marker then stays until another comment is opened.
+- Without a blank line there, and with **Highlights** on, there is no marker. The highlighted text shows the comment, and **Open thread** in its hover (or the sidebar) opens it; the marker then stays until its thread is closed or another comment is opened.
 - With **Highlights** off, the marker still goes on the blank line under the commented line when there is one; otherwise it stays on the commented line, as it does for a comment whose text was deleted.
 
-Choose **On the commented line** in **Setup → Project setup → Review appearance** to keep every marker on its line. The same choice is the `turnleaf.commentMarkers` setting. With word wrap off, markers are always on the commented line.
+Choose **On the commented line** to keep every marker on its line. The same choices are the `turnleaf.commentMarkers` setting. With word wrap off, markers are always on the commented line.
 
-"Word wrap on" means the `editor.wordWrap` setting is not `off`. Turnleaf cannot see **View: Toggle Word Wrap** (Option+Z on macOS, Alt+Z elsewhere): the toggle changes only the open file, the setting stays `off`, and markers stay on the commented line. To get markers below the paragraph, turn word wrap on in your settings, for example for LaTeX files only:
+"Word wrap on" means the `editor.wordWrap` setting is not `off`. Turnleaf cannot see **View: Toggle Word Wrap** (Option+Z on macOS, Alt+Z elsewhere): the toggle changes only the open file, the setting stays `off`, and markers stay on the commented line. To get markers in the text or below the paragraph, turn word wrap on in your settings, for example for LaTeX files only:
 
 ```json
 "[latex]": { "editor.wordWrap": "on" }
 ```
 
-Option+Z / Alt+Z still works after that. Toggling wrap off for a file leaves its markers on the blank lines, where they are not repeated.
+Option+Z / Alt+Z still works after that. Toggling wrap off for a file leaves its markers in the text or on the blank lines, where they are not repeated.
 
 ### Outline markers
 

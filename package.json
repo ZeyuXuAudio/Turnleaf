@@ -443,16 +443,18 @@
           "turnleaf.commentMarkers": {
             "type": "string",
             "enum": [
+              "inline",
               "belowParagraph",
               "commentedLine"
             ],
             "enumDescriptions": [
+              "In the text: an icon right after each comment's highlighted text, as an inlay hint, and no gutter marker. Cmd-click the icon (Ctrl-click on Windows and Linux) to open or close the thread under it, or hover it and choose Open thread. With inlay hints off, the icon is a mark that cannot be clicked; hover the highlight to open the thread. With Highlights off, markers go below the paragraph.",
               "On the blank line under the commented line. Without a blank line there, no marker: the highlighted text shows the comment, and hovering it opens the thread.",
               "On the line where the comment ends, repeated on each wrapped row of that line."
             ],
-            "default": "belowParagraph",
+            "default": "inline",
             "scope": "resource",
-            "description": "Where comment markers go in the gutter while word wrap is on. Cursor draws a marker on every wrapped row of its line; with word wrap off, markers stay on the commented line."
+            "description": "Where comment markers go while word wrap is on: in the text after each comment, or in the gutter. Cursor draws a gutter marker on every wrapped row of its line; with word wrap off, markers stay in the gutter on the commented line."
           },
           "turnleaf.deletionDisplay": {
             "type": "string",

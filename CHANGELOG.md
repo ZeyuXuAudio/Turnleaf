@@ -2,6 +2,20 @@
 
 All notable user-facing changes to Turnleaf are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- Comment markers **in the text**, the new default while word wrap is on (`turnleaf.commentMarkers`: `inline`, **In the text** under **Review appearance**): a 💬 icon right after each comment's highlighted text, which word wrap counts, and no gutter marker. Two comments on one line get two icons. Cmd-click an icon (Ctrl-click on Windows and Linux), or choose **Open thread** in its hover, to open the thread under it; Cmd-click it again or close the thread to remove the marker. A closed comment with an icon has no editor thread, so it is not in the editor's own **Comments** view, and closing a thread drops a reply typed but not submitted. Icons follow the Review chips and the **Highlights** switch; where inlay hints are switched off, a mark after the highlighted text stands for the comment. See [Where markers go with word wrap on](docs/guide/comments.md#where-markers-go-with-word-wrap-on).
+
+### Changed
+
+- With word wrap on, comment markers go in the text by default instead of below the paragraph. Choose **Below the paragraph** or **On the commented line** under **Review appearance** to keep gutter markers.
+
+### Fixed
+
+- With markers below the paragraph, a comment without a blank line under it that was opened from its hover or the sidebar kept its marker until another comment was opened; closing its thread now removes the marker.
+
 ## 0.10.9
 
 ### Added
