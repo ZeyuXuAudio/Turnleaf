@@ -8,7 +8,7 @@ import { classifyLiveEvent } from '../core/live';
 import { SyncService, pushReport, PushPlan, ReviewWorkflow, PullPlan, SendBlock, UndoPlan, planDifferences, irreversible, sameRemote, sameContent, projectedInspection, fingerprint, pullChanges } from '../core/folderWorkflow';
 import { OutgoingPicture, gitBlobSha1, isPicture, outgoingSummary, pictureConflict, pictureSummary, picturesIncoming, remotePictures, samePictures, sendsPicture } from '../core/pictures';
 import { ProjectStore, ProjectData, CommentDraft, CommentChange, isDecision, carrySelection } from '../core/projectStore';
-import { SuggestionAuthor, sameSuggestion, suggestionAuthors, suggestionRef, suggestionsInRange } from '../core/suggestions';
+import { SuggestionAuthor, authorKey, sameSuggestion, suggestionAuthors, suggestionRef, suggestionsInRange } from '../core/suggestions';
 import { readSaved, sameSaved, SavedTexts } from '../core/savedFiles';
 import { RemotePoller } from '../core/polling';
 import { DocState, Inspection, Suggestion } from '../core/models';
@@ -19,7 +19,7 @@ import { SessionExpiredError, SyncError, safeError } from '../core/errors';
 import { ActionResult, ActionTarget, Cause, Press, PressTracker, Refusal, SEND_COMMANDS, SETTLE_MS, causeText, eventName, pressNotice, sendGate, sendStarted } from '../core/actionLog';
 import { annotatePdf } from '../core/pdf';
 import { ReviewComputer } from './reviewComputer';
-import { projectPanel, projectContent, ProjectView, OutgoingView, UndoView, Surface, SuggestionRow, ThreadDetail, Place, ReviewFilter, reviewFilterDefault, matchesThreadFilter, matchesSuggestionFilter } from './panel';
+import { projectPanel, projectContent, ProjectView, OutgoingView, UndoView, Surface, SuggestionRow, ThreadDetail, Place, ReviewFilter, reviewFilterDefault, matchesThreadFilter, matchesSuggestionFilter, ReviewSort, reviewSorts, reviewAuthors, threadAuthorKey, authorCounts } from './panel';
 import { sourceExtensionList, sourceExtensions, validateTrackedFiles } from '../core/docState';
 import { ReviewDiffDecorations } from './diffDecorations';
 import { markerStyle } from './markerStyle';
@@ -83,7 +83,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
   const computer = new ReviewComputer(context.asAbsolutePath('dist/review-worker.js'));
   const computed = new Map<string, { inspection: Inspection; text: string; mapping: Mapping; rows: ReviewRow[] }>();
   const diskTexts = new Map<string, string>();
-  let service: SyncService | undefined, inspection: Inspection | undefined, cache: Cache = { schema: 1, anchors: {} }, reviews: Reviews = {}, rows: ReviewRow[] = [], author: string | undefined;
+  let service: SyncService | undefined, inspection: Inspection | undefined, cache: Cache = { schema: 1, anchors: {} }, reviews: Reviews = {}, rows: ReviewRow[] = [];
   let projectData: ProjectData = { schema: 2, anchors: {}, reviews: {}, pending: [] };
   let reviewFilesError = '', reviewFilesTimer: NodeJS.Timeout | undefined;
   let threads: vscode.CommentThread[] = [], panel: vscode.WebviewPanel | undefined, debounce: NodeJS.Timeout | undefined, pendingDraw: Promise<void> | undefined, drawAgain = false;
@@ -149,6 +149,11 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
   const writes = () => config().get<boolean>('allowWrites', false);
   const reviewFilesOn = () => config().get<boolean>('localReviewFiles', true);
   let reviewFilter: ReviewFilter = { ...reviewFilterDefault, ...context.workspaceState.get<Partial<ReviewFilter>>('turnleaf.reviewFilter') };
+  let reviewSort: ReviewSort = reviewSorts.find(sort => sort === context.workspaceState.get('turnleaf.reviewSort')) ?? 'place';
+  // The author menu's choice: one author's comments and suggestions, in the panel and the editor. Kept per
+  // workspace with the project it was made in, so linking another project starts with all authors.
+  let authorChoice = context.workspaceState.get<{ projectId?: string; key: string; name: string }>('turnleaf.reviewAuthor');
+  const chosenAuthor = () => authorChoice && authorChoice.projectId === config().get<string>('projectId') ? authorChoice : undefined;
   // While the window is in the background, a paused live connection is not
   // replaced by polling; checks resume when the window regains focus.
   const poller = new RemotePoller(() => paused ? Promise.resolve(true) : host.background(checkRemote), error => {
@@ -231,7 +236,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     const keep = reselecting && session === 'valid';
     reviewFilesError = ''; clearTimeout(reviewFilesTimer); reviewFilesTimer = undefined;
     inspection = undefined; service = undefined; rows = []; diffs.clear(); computed.clear(); diskTexts.clear(); computer.dispose(); lastSource = undefined; cached = true; needsPull = true; note = ''; statusVersion++; checking = keep;
-    cache = { schema: 1, anchors: {} }; reviews = {}; author = undefined; session = keep ? 'valid' : 'unknown'; configurationVersion++;
+    cache = { schema: 1, anchors: {} }; reviews = {}; session = keep ? 'valid' : 'unknown'; configurationVersion++;
     projectData = { schema: 2, anchors: {}, reviews: {}, pending: [] };
     threads.splice(0).forEach(dropThread); updateCommentingRanges(); prepared = undefined; resolutionPaths.clear(); closeLive();
     selectedThread = undefined; selectedDiff = undefined; setRevealed(undefined); decorated = { comments: 0, insertions: 0, deletions: 0, commentIcons: 0 }; previewColors.clear(); inlayHints.clear(); inlayHintsChanged.fire();
@@ -360,7 +365,8 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
       suggestionRows = nextSuggestions;
       rows = nextRows.sort((a, b) => Number(!a.line) - Number(!b.line) || a.path.localeCompare(b.path) || a.line - b.line || a.thread.id.localeCompare(b.thread.id));
       const pendingThreads = new Set(projectData.pending.map(draft => draft.threadId).filter(Boolean));
-      const threadVisible = (row: ReviewRow) => (!author || row.thread.messages.some(m => m.author === author))
+      const chosen = chosenAuthor();
+      const threadVisible = (row: ReviewRow) => (!chosen || threadAuthorKey(row.thread) === chosen.key)
         && (matchesThreadFilter(row.thread.resolved, pendingThreads.has(row.thread.id), reviewFilter) || revealedThread === row.thread.id);
       const previousThreads = new Map(threads.filter(t => !disposedThreads.has(t)).map(t => [ids.get(t)!, t]));
       const nextThreads: vscode.CommentThread[] = [];
@@ -426,7 +432,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
         if (highlightComments) for (const c of map?.changes ?? []) {
           // Decisions wait for Send, like resolving a comment.
           const decided = suggestionRows.find(row => row.path === path && row.id === c.id)?.decision;
-          if (!matchesSuggestionFilter(!!decided, reviewFilter)) continue;
+          if (!matchesSuggestionFilter(!!decided, reviewFilter) || chosen && authorKey(c) !== chosen.key) continue;
           const point = editor.document.positionAt(c.pos), md = new vscode.MarkdownString().appendMarkdown(`**${c.kind === 'insert' ? 'Suggested insertion' : 'Suggested deletion'}**`).appendText([c.author, shortDateTime(c.timestamp)].filter(Boolean).map(text => ` · ${text}`).join('')).appendMarkdown('\n\n').appendText(c.text).appendMarkdown('\n\n');
           const args = commandArgs([{ path, value: c.id }]);
           md.appendMarkdown(`${decided ? `*${decided === 'accept' ? 'Accept' : 'Reject'} on send* · ` : ''}[$(check) ${decided === 'accept' ? 'Undo accept' : 'Accept'}](command:turnleaf.acceptChange?${args}) · [$(close) ${decided === 'reject' ? 'Undo reject' : 'Reject'}](command:turnleaf.rejectChange?${args})`);
@@ -1076,12 +1082,14 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
   function view(): ProjectView {
     // Keep the last source's comments when its editor is replaced by a diff tab.
     const path = lastSource && service && relative(service.root, lastSource.document.uri.fsPath).replace(/\\/g, '/');
-    const visible = rows.filter(r => (allComments || r.path === path) && (!author || r.thread.messages.some(m => m.author === author)));
+    const chosen = chosenAuthor();
+    const visible = rows.filter(r => (allComments || r.path === path) && (!chosen || threadAuthorKey(r.thread) === chosen.key));
     // Applied incoming changes belong in Sync history, not in the current diff.
     const p = prepared?.complete ? undefined : prepared;
     return { name: inspection?.projectName ?? projectData.observed?.projectName ?? service?.projectId, server: config().get<string>('baseUrl'), files: service?.paths ?? config().get<string[]>('trackedFiles', []), state: stateLabel(), fetchedAt: inspection?.fetchedAt, writes: writes(), activePath: path, rows: visible, reviews, connected: session === 'valid', checking, linked: !!config().get<string>('projectId'), busy: host.isBusy(), interval: liveEnabled() ? 'live' : config().get('remoteCheckInterval', 10), live: !!live, checkedAt, freshness, recovery: !!cache.localApply, allComments, drafts: projectData.pending.map(draft => ({ id: draft.id, kind: draft.kind, path: draft.path, threadId: draft.threadId, text: draft.text, uncertain: draft.uncertain, ...draftPlace(draft),
         ...(unplacedDrafts.has(draft.id) || draft.kind === 'createThread' && standing?.blocked?.draftId === draft.id) && { unplaced: true }, ...draft.change && { suggestion: { kind: draft.change.kind, text: draft.change.text } } })),
-      version: context.extension.packageJSON.version, suggestionRows: suggestionRows.filter(s => allComments || s.path === path),
+      version: context.extension.packageJSON.version, suggestionRows: suggestionRows.filter(s => (allComments || s.path === path) && (!chosen || authorKey(s) === chosen.key)),
+      reviewSort, reviewAuthor: chosen?.key, reviewAuthors: reviewAuthors(rows, suggestionRows, chosen),
       outgoing: outgoingView(), undo: undoView(), undoLatest: lastSent && note === lastSent.note && !undoing && !p ? lastSent.id : undefined,
       detail: panel ? threadDetail(rows.find(r => r.thread.id === selectedThread)) : undefined,
       openComments: rows.filter(r => !r.thread.resolved).length, suggestions: inspection?.docs.reduce((n, d) => n + d.changes.length, 0) ?? 0, selectedThread, highlightComments, outlineMarkers: markers.enabled(), userId: inspection?.userId, reviewFilter, reviewFiles: reviewFilesOn(), commentMarkers: commentMarkerSetting(), deletionDisplay: deletionDisplaySetting(),
@@ -1208,7 +1216,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
       const pressedCommand = typeof message?.command === 'string' ? message.command : typeof message?.id === 'string' ? 'openThread' : '';
       const tag = { turnleafPress: true, surface, ...(() => { const press = presses.command(surface, localSeq(message?.press), pressedCommand); return press === undefined ? {} : { seq: press }; })() };
       if (typeof message?.id === 'string' && rows.some(r => r.thread.id === message.id)) void vscode.commands.executeCommand('turnleaf.openThread', message.id, tag);
-      if (['signIn', 'signInWithCookie', 'signOut', 'linkProject', 'openWalkthrough', 'configureFiles', 'enableWrites', 'refreshComments', 'pull', 'push', 'send', 'saveAll', 'openOutgoingDiff', 'undoSend', 'sendUndo', 'cancelUndo', 'sendReviewed', 'applyReviewed', 'applyAndReview', 'openPreviewDiff', 'cancelPreview', 'resolveConflict', 'useResolution', 'useRemoteVersion', 'keepLocalVersion', 'reviewDetails', 'recoverLocalApply', 'checkRemote', 'setCheckInterval', 'setSendCheck', 'toggleComments', 'toggleHighlights', 'toggleOutlineMarkers', 'showReviewPanel', 'openOverleaf', 'showSyncHistory', 'openReviewFiles', 'toggleReviewFiles', 'toggleReviewFilter', 'setCommentMarkers', 'setDeletionDisplay', 'editDraft', 'discardDraft', 'reattachDraft', 'newComment', 'reply', 'resolve', 'reopen', 'openThread', 'openSuggestion', 'acceptChange', 'rejectChange', 'acceptAllChanges', 'rejectAllChanges', 'decideAuthorChanges', 'editMessage', 'deleteMessage'].includes(message?.command)) void vscode.commands.executeCommand(`turnleaf.${message.command}`, { path: message.path, preview: message.preview, value: message.value, ...typeof message.text === 'string' && { text: message.text }, ...typeof message.message === 'string' && { message: message.message }, ...typeof message.revision === 'string' && { revision: message.revision } }, tag);
+      if (['signIn', 'signInWithCookie', 'signOut', 'linkProject', 'openWalkthrough', 'configureFiles', 'enableWrites', 'refreshComments', 'pull', 'push', 'send', 'saveAll', 'openOutgoingDiff', 'undoSend', 'sendUndo', 'cancelUndo', 'sendReviewed', 'applyReviewed', 'applyAndReview', 'openPreviewDiff', 'cancelPreview', 'resolveConflict', 'useResolution', 'useRemoteVersion', 'keepLocalVersion', 'reviewDetails', 'recoverLocalApply', 'checkRemote', 'setCheckInterval', 'setSendCheck', 'toggleComments', 'toggleHighlights', 'toggleOutlineMarkers', 'showReviewPanel', 'openOverleaf', 'showSyncHistory', 'openReviewFiles', 'toggleReviewFiles', 'toggleReviewFilter', 'setReviewSort', 'setReviewAuthor', 'setCommentMarkers', 'setDeletionDisplay', 'editDraft', 'discardDraft', 'reattachDraft', 'newComment', 'reply', 'resolve', 'reopen', 'openThread', 'openSuggestion', 'acceptChange', 'rejectChange', 'acceptAllChanges', 'rejectAllChanges', 'acceptAuthorChanges', 'rejectAuthorChanges', 'decideAuthorChanges', 'editMessage', 'deleteMessage'].includes(message?.command)) void vscode.commands.executeCommand(`turnleaf.${message.command}`, { path: message.path, preview: message.preview, value: message.value, ...typeof message.text === 'string' && { text: message.text }, ...typeof message.message === 'string' && { message: message.message }, ...typeof message.revision === 'string' && { revision: message.revision } }, tag);
     };
     viewListeners.set(surface, handle);
     context.subscriptions.push(webview.onDidReceiveMessage(handle));
@@ -1269,6 +1277,24 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     }
     await draw(); renderPanel();
   }, 'quiet');
+  // The list's order changes the panel only; the editor shows the same comments.
+  register('setReviewSort', async arg => {
+    const next = reviewSorts.find(sort => sort === arg?.value); if (!next) return;
+    reviewSort = next; await context.workspaceState.update('turnleaf.reviewSort', reviewSort); renderPanel();
+  }, 'quiet');
+  // One author's comments (those they started) and suggestions, or everyone's (no key).
+  async function chooseAuthor(key: string | undefined) {
+    const author = key === undefined ? undefined : reviewAuthors(rows, suggestionRows, chosenAuthor()).find(a => a.key === key);
+    if (key !== undefined && !author) return;
+    authorChoice = author && { projectId: config().get<string>('projectId'), key: author.key, name: author.name };
+    await context.workspaceState.update('turnleaf.reviewAuthor', authorChoice);
+    if (revealedThread && authorChoice) {
+      const row = rows.find(r => r.thread.id === revealedThread);
+      if (!row || threadAuthorKey(row.thread) !== authorChoice.key) setRevealed(undefined);
+    }
+    await draw(); renderPanel();
+  }
+  register('setReviewAuthor', async arg => { if (typeof arg?.value === 'string') await chooseAuthor(arg.value || undefined); }, 'quiet');
   register('setCommentMarkers', async arg => {
     if (!commentMarkerChoices.includes(arg?.value)) return;
     const scope = await host.scope();
@@ -1448,7 +1474,15 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     } finally { if (service === s) { checking = false; paintStatus(); } }
   }
   register('markReconciled', pull);
-  register('filterThreadsByAuthor', async () => { await ensure(); const names = [...new Set(rows.flatMap(r => r.thread.messages.map(m => m.author)))].sort(); const choice = await vscode.window.showQuickPick([{ label: 'All authors', value: undefined as string | undefined }, ...names.map(n => ({ label: n, value: n }))]); if (choice) { author = choice.value; await draw(); } }, 'quiet');
+  // The Command Palette twin of the panel's author menu.
+  register('filterThreadsByAuthor', async () => {
+    await ensure(); const chosen = chosenAuthor(), authors = reviewAuthors(rows, suggestionRows, chosen);
+    const shared = (name: string) => authors.filter(a => a.name === name).length > 1;
+    const choice = await vscode.window.showQuickPick([{ label: 'All authors', key: undefined as string | undefined, description: chosen ? undefined : 'Shown now' },
+      ...authors.map(a => ({ label: a.name, key: a.key as string | undefined, description: [authorCounts(a), shared(a.name) && a.key, a.key === chosen?.key && 'Shown now'].filter(Boolean).join(' · ') }))],
+      { title: 'Show the comments and suggestions of', placeHolder: 'A comment counts for the author who started it' });
+    if (choice) await chooseAuthor(choice.key);
+  }, 'quiet');
   register('exportReviewLog', async () => { await ensure(); await draw(); const path = await workspacePath(service!.root, config().get<string>('reviewLogPath', 'docs/overleaf_review_log.md')); if (service!.paths.includes(relative(service!.root, path).replace(/\\/g, '/'))) throw new SyncError('The review log cannot overwrite a tracked source file.', 'configuration'); await vscode.workspace.fs.createDirectory(vscode.Uri.file(dirname(path))); await writeFile(path, renderReviewLog(inspection!, rows, reviews, (await service!.state.read()).revision)); await vscode.window.showTextDocument(vscode.Uri.file(path)); });
   for (const kind of ['addressed', 'declined', 'open'] as const) register(kind === 'open' ? 'markOpen' : kind === 'addressed' ? 'markAddressed' : 'markDeclined', async arg => {
     const row = await pick(arg); if (!row) return;

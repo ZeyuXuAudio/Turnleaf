@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDocument } from 'htmlparser2';
 import { Element, isTag, NodeWithChildren } from 'domhandler';
-import { projectContent, projectPanel, ProjectView, OutgoingView, reviewFilterDefault, matchesThreadFilter, matchesSuggestionFilter } from '../src/extension/panel';
+import { projectContent, projectPanel, ProjectView, OutgoingView, reviewFilterDefault, matchesThreadFilter, matchesSuggestionFilter, reviewAuthors, threadAuthorKey, authorCounts } from '../src/extension/panel';
 import { historyPage } from '../src/extension/history';
 import { shortDateTime } from '../src/extension/format';
 
@@ -458,6 +458,65 @@ test('review filter chips list open, resolved, suggestions and going-out items, 
   assert.equal(matchesSuggestionFilter(false, { open: true, resolved: false, suggestions: false, outgoing: true }), false, 'Undecided suggestions hide when Suggestions is off');
   assert.equal(matchesSuggestionFilter(true, { open: true, resolved: false, suggestions: false, outgoing: true }), true, 'Decided suggestions match Going out');
   assert.equal(matchesSuggestionFilter(true, { open: true, resolved: false, suggestions: false, outgoing: false }), false);
+});
+
+test('the sort menu orders the list by place, by creation or by the latest reply, newest first', () => {
+  const at = (day: number) => new Date(2026, 10, day, 12).toISOString();
+  const thread = (id: string, path: string, line: number, days: number[]) => ({ path, docId: 'd', line, excerpt: '', anchor: { label: 'unchanged', ranges: [] },
+    thread: { id, resolved: false, messages: days.map((day, n) => ({ id: `${id}-${n}`, author: 'A', timestamp: at(day), text: n ? `Reply ${id}` : `Thread ${id}` })) } }) as any;
+  const rows = [thread('t1', 'main.tex', 10, [1, 10]), thread('t2', 'intro.tex', 5, [5]), thread('t3', 'main.tex', 2, [3, 4])];
+  const suggestionRows = [{ id: 's1', path: 'main.tex', line: 20, pos: 9, kind: 'insert' as const, text: 'Suggested s1', author: 'B', timestamp: at(7) }];
+  const order = (html: string) => ['Thread t1', 'Thread t2', 'Thread t3', 'Suggested s1'].map(label => [label, html.indexOf(label)] as const).sort((a, b) => a[1] - b[1]).map(([label]) => label.split(' ')[1]);
+  const base = { rows, suggestionRows, allComments: true, activePath: 'main.tex' };
+  const place = projectContent(view(base));
+  assert.deepEqual(order(place), ['t2', 't3', 't1', 's1'], 'Place: by file, then line');
+  assert.equal(elements(place).filter(n => n.attribs.class === 'file-heading').length, 2);
+  const created = projectContent(view({ ...base, reviewSort: 'created' }));
+  assert.deepEqual(order(created), ['s1', 't2', 't3', 't1'], 'Created: newest first');
+  assert.equal(elements(created).filter(n => n.attribs.class === 'file-heading').length, 0, 'No file headings in a time order');
+  assert.match(created, /main\.tex · L10/); assert.match(created, /intro\.tex · L5/);
+  assert.deepEqual(order(projectContent(view({ ...base, reviewSort: 'lastReply' }))), ['t1', 's1', 't2', 't3'], 'Last reply: newest activity first');
+  assert.doesNotMatch(projectContent(view({ ...base, allComments: false, rows: [rows[0], rows[2]], suggestionRows: [], reviewSort: 'created' })), /main\.tex · L/, 'One file: line only');
+  const menu = (html: string) => elements(html).filter(n => n.attribs['data-command'] === 'setReviewSort').map(n => [n.attribs['data-value'], n.attribs['aria-pressed']]);
+  assert.deepEqual(menu(place), [['place', 'true'], ['created', 'false'], ['lastReply', 'false']]);
+  assert.deepEqual(menu(created), [['place', 'false'], ['created', 'true'], ['lastReply', 'false']]);
+  const face = (html: string) => elements(html).find(n => n.name === 'summary' && (n.parent as Element).attribs['data-menu'] === 'sort')!;
+  assert.equal(face(place).attribs.class, 'icon-button'); assert.equal(face(place).attribs['aria-label'], 'Sort: Place in the text');
+  assert.equal(face(created).attribs.class, 'icon-button active', 'A time order tints the button'); assert.equal(face(created).attribs['aria-label'], 'Sort: Created, newest first');
+  // A suggestion file's Accept all stays in a time order while the list holds one file.
+  const two = [{ ...suggestionRows[0] }, { ...suggestionRows[0], id: 's2', line: 21 }];
+  assert(command(elements(projectContent(view({ activePath: 'main.tex', suggestionRows: two, reviewSort: 'created' }))), 'acceptAllChanges'));
+  assert(!command(elements(projectContent(view({ activePath: 'main.tex', allComments: true, suggestionRows: [...two, { ...two[0], id: 's3', path: 'intro.tex' }, { ...two[0], id: 's4', path: 'intro.tex' }], reviewSort: 'created' }))), 'acceptAllChanges'), 'Several files by time: Accept all only in place order');
+});
+
+test('the author menu lists who started comments or made suggestions, and narrows the list and Accept all to one author', () => {
+  const thread = (id: string, messages: { author: string; authorId?: string }[]) => ({ path: 'main.tex', docId: 'd', line: 1, excerpt: '', anchor: { label: 'unchanged', ranges: [] },
+    thread: { id, resolved: false, messages: messages.map((m, n) => ({ id: `${id}-${n}`, text: `Thread ${id}`, ...m })) } }) as any;
+  const rows = [thread('t1', [{ author: 'Anna Weber', authorId: 'u1' }, { author: 'Ben Ortiz', authorId: 'u2' }]), thread('t2', [{ author: 'You', authorId: 'u1' }]), thread('t3', [{ author: 'Ben Ortiz', authorId: 'u2' }])];
+  const s = (id: string, author: string, authorId?: string) => ({ id, path: 'main.tex', line: 2, pos: 1, kind: 'insert' as const, text: id, author, ...authorId && { authorId } });
+  const suggestions = [s('s1', 'Ben Ortiz', 'u2'), s('s2', 'Ben Ortiz', 'u2'), s('s3', 'Chen <b>Li</b>')];
+  const authors = reviewAuthors(rows, suggestions);
+  assert.deepEqual(authors.map(a => [a.key, a.name, a.comments, a.suggestions]), [['u1', 'Anna Weber', 2, 0], ['u2', 'Ben Ortiz', 1, 2], ['Chen <b>Li</b>', 'Chen <b>Li</b>', 0, 1]],
+    'By name; a reply does not count; your pending comment counts under your account and name');
+  assert.equal(threadAuthorKey(rows[0].thread), 'u1');
+  assert.deepEqual(reviewAuthors([], [], { key: 'u9', name: 'Gone' }).map(a => [a.key, a.comments, a.suggestions]), [['u9', 0, 0]], 'The chosen author stays listed');
+  assert.deepEqual(authors.map(authorCounts), ['2 comments', '1 comment · 2 suggestions', '1 suggestion']);
+  // The workspace passes only Ben's comments and suggestions once Ben is chosen.
+  const ben = view({ activePath: 'main.tex', rows: [rows[2]], suggestionRows: suggestions.slice(0, 2), reviewAuthor: 'u2', reviewAuthors: authors });
+  const html = projectContent(ben), nodes = elements(html);
+  assert.deepEqual(nodes.filter(n => n.attribs['data-command'] === 'setReviewAuthor').map(n => [n.attribs['data-value'], n.attribs['aria-pressed']]), [['', 'false'], ['u1', 'false'], ['u2', 'true'], ['Chen <b>Li</b>', 'false']]);
+  assert.doesNotMatch(html, /<b>Li<\/b>/, 'Author names are escaped');
+  const face = nodes.find(n => n.name === 'summary' && (n.parent as Element).attribs['data-menu'] === 'author')!;
+  assert.equal(face.attribs.class, 'icon-button active'); assert.equal(face.attribs['aria-label'], 'Author: Ben Ortiz'); assert.equal(text(face), 'BO', 'The chosen author shows as initials');
+  assert.equal(command(nodes, 'acceptAuthorChanges')?.attribs['data-value'], 'u2', "Accept all takes only the chosen author's suggestions");
+  assert.equal(command(nodes, 'rejectAuthorChanges')?.attribs['data-path'], 'main.tex');
+  assert(!command(nodes, 'acceptAllChanges') && !command(nodes, 'decideAuthorChanges'));
+  assert.match(projectContent(view({ activePath: 'main.tex', reviewAuthor: 'u2', reviewAuthors: authors })), /No comments or suggestions from Ben Ortiz in this view/);
+  const everyone = elements(projectContent(view({ activePath: 'main.tex', rows, reviewAuthors: authors })));
+  assert.equal(everyone.find(n => n.name === 'summary' && (n.parent as Element).attribs['data-menu'] === 'author')!.attribs['aria-label'], 'Author: all authors');
+  assert(!elements(projectContent(view({}))).some(n => n.attribs['data-menu'] === 'author'), 'No author menu without authors');
+  const sameName = projectContent(view({ reviewAuthors: reviewAuthors([], [s('a', 'Sam', 'u1'), s('b', 'Sam', 'u2')]) }));
+  assert.match(sameName, /1 suggestion · u1/); assert.match(sameName, /1 suggestion · u2/);
 });
 
 test('the Setup tab has a switch for comment files for AI agents and scripts', () => {

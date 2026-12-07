@@ -4,9 +4,12 @@ Turnleaf shows the comments and suggestions of the linked Overleaf project in th
 
 ## The Review tab
 
-The **Review** tab in the sidebar lists comments and suggestions as cards, grouped by file and sorted by line. The bar at the top shows how many comments are open and how many suggestions there are.
+The **Review** tab in the sidebar lists comments and suggestions as cards, grouped by file and sorted by line unless you choose another order. The bar at the top shows how many comments are open and how many suggestions there are.
 
 - **Current file** / **All files** chooses whether the list follows the source file you are editing (including split editors) or shows every selected file.
+- **Sort** (the arrows icon next to **Highlights**) orders the list by **Place in the text** (by file, then by line; the default), **Created** (the newest comment or suggestion first) or **Last reply** (the thread with the newest message first; a suggestion counts by its own date). In an order by time the list has no file headings: when it spans more than one file, each card names its file next to the line (for example **main.tex · L42**), and **Accept all** and **Reject all** show only while the list holds one file. While the list is ordered by time the icon is tinted and shows the order chosen. The order is kept for the workspace.
+- **Author** (the person icon) shows only the comments one author started and the suggestions they made, in the list and in the editor. Its menu lists everyone who started a comment or made a suggestion, with their counts; replying to a thread does not make someone its author, and a comment of yours waiting for Send counts as yours. While an author is chosen, the icon shows their initials, the chips count only their items, and **Accept all** and **Reject all** decide only their suggestions. The counts at the top stay those of the whole project. Two accounts with the same name are listed separately. The choice is kept for the workspace until you link another project; **Turnleaf: Filter Threads by Author** in the Command Palette makes the same choice.
+- Both menus open with a click, **Enter** or **Space**; the arrow keys move through a menu and **Escape** closes it.
 - **Highlights** turns inline editor highlights for the selected review items (commented text, suggested insertions and struck-through suggested deletions) on or off. The choice is kept for the workspace.
 - The chips **Open**, **Resolved**, **Suggestions** and **Going out** choose what both the list and the editor show, each with its count. **Going out** means threads and suggestions with a change waiting for Send. An item shows when any of its kinds is on. **Resolved** starts off; the choice is kept for the workspace.
 - **Comment** starts a new comment on the text selected in the editor (see [New comments](#new-comments)).
@@ -19,7 +22,6 @@ Click a card to select it and open its thread in the editor. The selected card h
 
 **Open Larger View** in the sidebar title bar opens the same overview beside the editor, in two columns: the list on the left, and the selected thread with its commented text, the surrounding lines and all messages on the right.
 
-**Turnleaf: Filter Threads by Author** limits the comments to one author.
 
 ## Markers and highlights in the editor
 
@@ -99,7 +101,7 @@ To decide a suggestion:
 To decide several suggestions at once:
 
 - **In a selection.** Select text and choose **Turnleaf: Accept Suggestions in Selection on Send** or **Turnleaf: Reject Suggestions in Selection on Send** from the editor's context menu or the Command Palette. As in Overleaf's review panel, this decides every suggested insertion that overlaps the selection and every suggested deletion inside it, including one at either edge of the selection. With several selections, it decides the suggestions of all of them.
-- **By author.** When a file has suggestions from two or more authors, **By author…** next to **Accept all** lists each author with their number of suggestions, to accept or reject all of theirs in that file. **Turnleaf: Accept Suggestions by Author in File on Send** and **Turnleaf: Reject Suggestions by Author in File on Send** do the same from the Command Palette for the file you are editing. Two accounts with the same name are listed separately.
+- **By author.** When a file has suggestions from two or more authors, **By author…** next to **Accept all** lists each author with their number of suggestions, to accept or reject all of theirs in that file. **Turnleaf: Accept Suggestions by Author in File on Send** and **Turnleaf: Reject Suggestions by Author in File on Send** do the same from the Command Palette for the file you are editing. Two accounts with the same name are listed separately. While the Review tab's **Author** menu shows one author, **Accept all** and **Reject all** act on that author's suggestions only, and **By author…** is not shown.
 
 Choosing the same decision again for the same suggestions undoes it, as with **Accept all**; when only some of them have it, the rest get it too.
 

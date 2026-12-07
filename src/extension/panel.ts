@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { ReviewRow, anchorLabel, localStatus, textGone } from '../core/review';
 import { Reviews } from '../core/storage';
-import { suggestionAuthors } from '../core/suggestions';
+import { authorKey, suggestionAuthors } from '../core/suggestions';
+import type { Thread } from '../core/models';
 import { brandMark, icon, Icon } from './icons';
 import { panelStyle } from './panelStyle';
 import type { CommentChange } from '../core/projectStore';
@@ -37,6 +38,33 @@ export const matchesThreadFilter = (resolved: boolean, pending: boolean, filter:
   (resolved ? filter.resolved : filter.open) || (filter.outgoing && pending);
 export const matchesSuggestionFilter = (decided: boolean, filter: ReviewFilter): boolean =>
   filter.suggestions || (filter.outgoing && decided);
+/** The Review list's order: place in the text (file, then line), or newest first by when a comment was created or last replied to. */
+export type ReviewSort = 'place' | 'created' | 'lastReply';
+export const reviewSorts: readonly ReviewSort[] = ['place', 'created', 'lastReply'];
+/** Someone who started a comment or made a suggestion. key: the Overleaf user ID when known, the name otherwise. */
+export interface ReviewAuthor { key: string; name: string; comments: number; suggestions: number }
+/** The author who started a thread: the author menu filters by this author only, not by those who replied. */
+export const threadAuthorKey = (thread: Thread): string | undefined => thread.messages[0] && authorKey(thread.messages[0]);
+/**
+ * The authors of the project's comments and suggestions, by name, each with their counts. A pending
+ * comment of yours ("You") counts under your account. The chosen author stays listed when nothing of
+ * theirs is left, so the choice can be seen and cleared.
+ */
+export function reviewAuthors(rows: ReviewRow[], suggestions: Pick<SuggestionRow, 'author' | 'authorId'>[], chosen?: { key: string; name: string }): ReviewAuthor[] {
+  const authors = new Map<string, ReviewAuthor>();
+  const count = (person: { author: string; authorId?: string } | undefined, kind: 'comments' | 'suggestions') => {
+    if (!person) return;
+    const key = authorKey(person), known = authors.get(key);
+    if (!known) authors.set(key, { key, name: person.author, comments: 0, suggestions: 0, [kind]: 1 });
+    else { known[kind]++; if (known.name === 'You' && person.author !== 'You') known.name = person.author; }
+  };
+  for (const row of rows) count(row.thread.messages[0], 'comments');
+  for (const s of suggestions) count(s, 'suggestions');
+  if (chosen && !authors.has(chosen.key)) authors.set(chosen.key, { ...chosen, comments: 0, suggestions: 0 });
+  return [...authors.values()].sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+}
+/** "3 comments · 1 suggestion", leaving out what the author has none of. */
+export const authorCounts = (a: ReviewAuthor) => [a.comments && plural(a.comments, 'comment'), a.suggestions && plural(a.suggestions, 'suggestion')].filter(Boolean).join(' · ') || 'Nothing in this project now';
 /**
  * The standing outgoing summary: what Send would write, from the saved files, the
  * queued comment changes and the last observed Overleaf state.
@@ -101,6 +129,12 @@ export interface ProjectView {
   /** The signed-in Overleaf user, whose own messages can be edited. */
   userId?: string;
   reviewFilter?: ReviewFilter;
+  /** The list's order; place by default. */
+  reviewSort?: ReviewSort;
+  /** The chosen author's key: rows and suggestionRows hold only what this author started. */
+  reviewAuthor?: string;
+  /** Everyone the author menu offers. */
+  reviewAuthors?: ReviewAuthor[];
   /** Where comment markers go with word wrap on (`turnleaf.commentMarkers`): an icon after the commented text (the default), below the paragraph (none when no blank line follows) or on the commented line. */
   commentMarkers?: CommentMarkers;
   /** How suggested deletions are drawn in the editor (`turnleaf.deletionDisplay`). */
@@ -309,10 +343,12 @@ export function projectContent(view: ProjectView, surface: Surface = 'sidebar'):
   const own = (message: ReviewRow['thread']['messages'][number]) => !!view.userId && message.authorId === view.userId && !!message.id && !message.id.startsWith('draft:');
   const messageActions = (row: ReviewRow, message: ReviewRow['thread']['messages'][number]) => own(message)
     ? `${compact('editMessage', 'Edit your comment', 'edit', `data-value="${escape(row.thread.id)}" data-message="${escape(message.id!)}"`)}${compact('deleteMessage', 'Delete your comment on send', 'trash', `data-value="${escape(row.thread.id)}" data-message="${escape(message.id!)}"`)}` : '';
-  const lineChip = (row: ReviewRow) => !row.line ? '<span class="chip">Unplaced</span>' : textGone(row.anchor.label)
-    ? `<span class="chip" title="Where the text was before it was deleted">near L${row.line}</span>` : `<span class="chip">L${row.line}</span>`;
+  // A list ordered by time across files names the file on each card instead of under a file heading.
+  const lineChip = (row: ReviewRow, withPath = false) => { const where = withPath ? `${escape(row.path)} · ` : '';
+    return !row.line ? `<span class="chip">${where}Unplaced</span>` : textGone(row.anchor.label)
+      ? `<span class="chip" title="Where the text was before it was deleted">${where}near L${row.line}</span>` : `<span class="chip">${where}L${row.line}</span>`; };
   const goneText = (row: ReviewRow) => textGone(row.anchor.label) && row.excerpt ? row.excerpt + (row.excerpt.length >= 80 ? '…' : '') : '';
-  const threadCard = (row: ReviewRow) => {
+  const threadCard = (row: ReviewRow, withPath = false) => {
     const first = row.thread.messages[0], replies = row.thread.messages.length - 1, latest = replies ? row.thread.messages[replies] : undefined;
     const replyItem = (message: ReviewRow['thread']['messages'][number]) => `<button type="button" class="card-reply" data-id="${escape(row.thread.id)}" tabindex="-1"><span class="reply-head"><strong>${escape(message.author)}</strong><span class="meta">${escape(when(message.timestamp))}</span>${message.id?.startsWith('draft:') ? '<span class="badge pending">Pending send</span>' : ''}</span><span class="reply-text">${escape(message.text)}</span></button>`;
     // The newest reply under the first message, so the card shows where the discussion stands;
@@ -321,7 +357,7 @@ export function projectContent(view: ProjectView, surface: Surface = 'sidebar'):
     const foot = replies ? `<details class="card-replies" data-section="replies:${escape(row.thread.id)}"><summary><span class="meta reply-count">${plural(replies, 'reply', 'replies')}</span>${badges(row)}</summary><div class="reply-list">${row.thread.messages.slice(1).map(replyItem).join('')}</div></details>`
       : badges(row) ? `<div class="card-foot">${badges(row)}</div>` : '';
     return `<article class="card${view.selectedThread === row.thread.id ? ' selected' : ''}${row.thread.resolved ? ' resolved' : ''}">
-      <div class="card-head"><span class="avatar">${escape(initials(first?.author ?? '?'))}</span><button type="button" class="card-main" data-id="${escape(row.thread.id)}" aria-pressed="${view.selectedThread === row.thread.id}"><strong>${escape(first?.author ?? 'Unknown author')}</strong><span class="meta">${escape(when(first?.timestamp))}${when(first?.timestamp) ? ' · ' : ''}${lineChip(row)}</span></button>${resolveButton(row)}</div>
+      <div class="card-head"><span class="avatar">${escape(initials(first?.author ?? '?'))}</span><button type="button" class="card-main" data-id="${escape(row.thread.id)}" aria-pressed="${view.selectedThread === row.thread.id}"><strong>${escape(first?.author ?? 'Unknown author')}</strong><span class="meta">${escape(when(first?.timestamp))}${when(first?.timestamp) ? ' · ' : ''}${lineChip(row, withPath)}</span></button>${resolveButton(row)}</div>
       ${goneText(row) ? `<p class="card-quote gone" title="The text this comment was on">${escape(goneText(row))}</p>` : ''}
       <button type="button" class="card-text" data-id="${escape(row.thread.id)}" tabindex="-1">${escape(first?.text ?? '')}</button>
       <button type="button" class="text-toggle" data-text-toggle="${escape(row.thread.id)}" aria-expanded="false" hidden>Show more</button>
@@ -335,33 +371,62 @@ export function projectContent(view: ProjectView, surface: Surface = 'sidebar'):
     const label = s.decision === decision ? `Undo ${decision}` : `${decision === 'accept' ? 'Accept' : 'Reject'} on send`;
     return `<button type="button" class="icon-button decide ${decision}" data-command="${decision}Change" data-path="${escape(s.path)}" data-value="${escape(s.id)}" aria-pressed="${s.decision === decision}" aria-label="${label}" title="${label}"${view.busy ? ' disabled' : ''}>${icon(decision === 'accept' ? 'check' : 'close')}</button>`;
   };
-  const suggestionCard = (s: SuggestionRow) => `<article class="card change ${s.kind}${s.decision ? ' decided' : ''}"><div class="card-head"><span class="avatar">${escape(initials(s.author))}</span>
-    <button type="button" class="card-main" data-command="openSuggestion" data-path="${escape(s.path)}" data-value="${s.pos}" aria-label="${escape(s.author)}: ${s.kind === 'insert' ? 'Added' : 'Deleted'} ${escape(clip(s.text.replace(/\n/g, '⏎'), 120))}. Line ${s.line}. Open suggestion"><strong>${escape(s.author)}</strong><span class="meta">${escape(when(s.timestamp))}${when(s.timestamp) ? ' · ' : ''}<span class="chip">L${s.line}</span></span></button>${decideButton(s, 'accept')}${decideButton(s, 'reject')}</div>
+  const suggestionCard = (s: SuggestionRow, withPath = false) => `<article class="card change ${s.kind}${s.decision ? ' decided' : ''}"><div class="card-head"><span class="avatar">${escape(initials(s.author))}</span>
+    <button type="button" class="card-main" data-command="openSuggestion" data-path="${escape(s.path)}" data-value="${s.pos}" aria-label="${escape(s.author)}: ${s.kind === 'insert' ? 'Added' : 'Deleted'} ${escape(clip(s.text.replace(/\n/g, '⏎'), 120))}. Line ${s.line}. Open suggestion"><strong>${escape(s.author)}</strong><span class="meta">${escape(when(s.timestamp))}${when(s.timestamp) ? ' · ' : ''}<span class="chip">${withPath ? `${escape(s.path)} · ` : ''}L${s.line}</span></span></button>${decideButton(s, 'accept')}${decideButton(s, 'reject')}</div>
     <button type="button" class="card-text" data-command="openSuggestion" data-path="${escape(s.path)}" data-value="${s.pos}" tabindex="-1">${suggestionText(s)}</button>
     ${s.decision ? `<div class="card-foot"><span class="badge pending">${s.decision === 'accept' ? 'Accept' : 'Reject'} on send</span></div>` : ''}</article>`;
   // A labelled switch: the editor highlights the selected review items, or none.
   const highlightSwitch = `<button type="button" class="switch" role="switch" data-command="toggleHighlights" aria-checked="${view.highlightComments !== false}" title="${view.highlightComments !== false ? 'Selected review items are highlighted in the editor. Click to hide the highlights.' : 'Review highlights are hidden in the editor. Click to show them.'}"${view.busy ? ' disabled' : ''}><span class="track" aria-hidden="true"><span class="thumb"></span></span>Highlights</button>`;
-  // Accept or reject every suggestion in a file, or one author's; again to undo.
+  // Accept or reject every suggestion in a file, or one author's; again to undo. With an author
+  // chosen in the author menu, the list holds only theirs, and so do these buttons.
+  const chosenAuthor = view.reviewAuthor ? view.reviewAuthors?.find(a => a.key === view.reviewAuthor) ?? { key: view.reviewAuthor, name: view.reviewAuthor, comments: 0, suggestions: 0 } : undefined;
   const bulk = (path: string, suggestions: SuggestionRow[]) => {
     if (suggestions.length < 2) return '';
     const all = (decision: 'accept' | 'reject') => suggestions.every(s => s.decision === decision);
-    const byAuthor = suggestionAuthors(suggestions).length > 1 ? small('decideAuthorChanges', 'By author…', { className: 'decide-author', attrs: `data-path="${escape(path)}"`, title: 'Accept or reject the suggestions of one author in this file' }) : '';
-    return `<div class="bulk"><span class="meta">${plural(suggestions.length, 'suggestion')}</span>${small('acceptAllChanges', all('accept') ? 'Undo accept all' : 'Accept all', { className: 'decide-all accept', attrs: `data-path="${escape(path)}"` })}${small('rejectAllChanges', all('reject') ? 'Undo reject all' : 'Reject all', { className: 'decide-all reject', attrs: `data-path="${escape(path)}"` })}${byAuthor}</div>`;
+    const attrs = `data-path="${escape(path)}"${chosenAuthor ? ` data-value="${escape(chosenAuthor.key)}"` : ''}`;
+    const byAuthor = !chosenAuthor && suggestionAuthors(suggestions).length > 1 ? small('decideAuthorChanges', 'By author…', { className: 'decide-author', attrs, title: 'Accept or reject the suggestions of one author in this file' }) : '';
+    return `<div class="bulk"><span class="meta">${plural(suggestions.length, 'suggestion')}</span>${small(chosenAuthor ? 'acceptAuthorChanges' : 'acceptAllChanges', all('accept') ? 'Undo accept all' : 'Accept all', { className: 'decide-all accept', attrs })}${small(chosenAuthor ? 'rejectAuthorChanges' : 'rejectAllChanges', all('reject') ? 'Undo reject all' : 'Reject all', { className: 'decide-all reject', attrs })}${byAuthor}</div>`;
   };
-  type Item = { path: string; line: number; html: string; kinds: (keyof ReviewFilter)[] };
+  const sort = view.reviewSort ?? 'place';
+  // Times as milliseconds; an item without one goes after those with one.
+  const time = (timestamp?: string | number) => { const at = timestamp === undefined ? NaN : new Date(timestamp).getTime(); return Number.isFinite(at) ? at : undefined; };
+  const paths = new Set([...view.rows.map(row => row.path), ...(view.suggestionRows ?? []).map(s => s.path)]);
+  const withPath = sort !== 'place' && (!!view.allComments || paths.size > 1);
+  type Item = { path: string; line: number; html: string; kinds: (keyof ReviewFilter)[]; created?: number; latest?: number };
   const filter = view.reviewFilter ?? reviewFilterDefault;
-  const all: Item[] = [...view.rows.map(row => ({ path: row.path, line: row.line || Number.MAX_SAFE_INTEGER, html: threadCard(row),
-      kinds: [row.thread.resolved ? 'resolved' as const : 'open' as const, ...pending.has(row.thread.id) ? ['outgoing' as const] : []] })),
-    ...(view.suggestionRows ?? []).map(s => ({ path: s.path, line: s.line, html: suggestionCard(s), kinds: ['suggestions' as const, ...s.decision ? ['outgoing' as const] : []] }))].sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+  const all: Item[] = [...view.rows.map(row => {
+      const created = time(row.thread.messages[0]?.timestamp), times = row.thread.messages.map(m => time(m.timestamp)).filter((at): at is number => at !== undefined);
+      return { path: row.path, line: row.line || Number.MAX_SAFE_INTEGER, html: threadCard(row, withPath), created, latest: times.length ? Math.max(...times) : undefined,
+        kinds: [row.thread.resolved ? 'resolved' as const : 'open' as const, ...pending.has(row.thread.id) ? ['outgoing' as const] : []] };
+    }),
+    ...(view.suggestionRows ?? []).map(s => ({ path: s.path, line: s.line, html: suggestionCard(s, withPath), created: time(s.timestamp), latest: time(s.timestamp), kinds: ['suggestions' as const, ...s.decision ? ['outgoing' as const] : []] }))];
+  const byPlace = (a: Item, b: Item) => a.path.localeCompare(b.path) || a.line - b.line;
+  const newest = (key: 'created' | 'latest') => (a: Item, b: Item) => (b[key] ?? -Infinity) - (a[key] ?? -Infinity) || byPlace(a, b);
+  all.sort(sort === 'created' ? newest('created') : sort === 'lastReply' ? newest('latest') : byPlace);
   const items = all.filter(item => item.kinds.some(kind => filter[kind]));
   const chip = (kind: keyof ReviewFilter, label: string) => `<button type="button" class="filter-chip" data-command="toggleReviewFilter" data-value="${kind}" aria-pressed="${filter[kind]}"${view.busy ? ' disabled' : ''}>${label}<span class="n">${all.filter(item => item.kinds.includes(kind)).length}</span></button>`;
   const chips = `<div class="filter-chips" role="group" aria-label="List">${chip('open', 'Open')}${chip('resolved', 'Resolved')}${chip('suggestions', 'Suggestions')}${chip('outgoing', 'Going out')}</div>`;
   const byPath = new Map<string, Item[]>();
   for (const item of items) { const group = byPath.get(item.path) ?? []; group.push(item); byPath.set(item.path, group); }
+  // Two icon buttons beside Highlights, each opening a short menu; tinted while the list is not in its default order or shows one author only.
+  const menuItem = (command: string, value: string, pressed: boolean, lead: string, label: string, note: string, title = '') => `<button type="button" class="menu-item" data-command="${command}" data-value="${escape(value)}" aria-pressed="${pressed}"${title ? ` title="${escape(title)}"` : ''}${view.busy ? ' disabled' : ''}>${lead}<span class="menu-label">${escape(label)}${note ? `<span class="meta">${escape(note)}</span>` : ''}</span><span class="menu-check">${icon('check')}</span></button>`;
+  const menu = (id: string, label: string, active: boolean, face: string, body: string) => `<details class="menu-button" data-menu="${id}"><summary class="icon-button${active ? ' active' : ''}" aria-label="${escape(label)}" title="${escape(label)}">${face}</summary><div class="menu" role="group" aria-label="${escape(label)}">${body}</div></details>`;
+  const sorts: Record<ReviewSort, [Icon, string, string]> = { place: ['sort', 'Place in the text', 'File, then line'], created: ['commentAdd', 'Created', 'Newest first'], lastReply: ['reply', 'Last reply', 'Newest first'] };
+  const sortMenu = menu('sort', `Sort: ${sorts[sort][1]}${sort === 'place' ? '' : ', newest first'}`, sort !== 'place', icon(sorts[sort][0]),
+    reviewSorts.map(k => menuItem('setReviewSort', k, k === sort, icon(sorts[k][0]), sorts[k][1], sorts[k][2])).join(''));
+  const people = view.reviewAuthors ?? [], sharedName = (a: ReviewAuthor) => people.filter(b => b.name === a.name).length > 1;
+  const authorMenu = people.length || chosenAuthor ? menu('author', chosenAuthor ? `Author: ${chosenAuthor.name}` : 'Author: all authors', !!chosenAuthor,
+    chosenAuthor ? `<span class="avatar">${escape(initials(chosenAuthor.name))}</span>` : icon('person'),
+    menuItem('setReviewAuthor', '', !chosenAuthor, icon('person'), 'All authors', '')
+      + people.map(a => menuItem('setReviewAuthor', a.key, a.key === chosenAuthor?.key, `<span class="avatar">${escape(initials(a.name))}</span>`, a.name, authorCounts(a) + (sharedName(a) ? ` · ${a.key}` : ''), sharedName(a) ? `Overleaf user ${a.key}` : '')).join('')) : '';
+  const listItems = sort === 'place'
+    ? [...byPath].map(([path, group]) => `${view.allComments || byPath.size > 1 ? `<div class="file-heading">${icon('file')}${escape(path)}</div>` : ''}${filter.suggestions ? bulk(path, (view.suggestionRows ?? []).filter(s => s.path === path)) : ''}${group.map(item => item.html).join('')}`).join('')
+    // By time there are no file headings; the file's Accept all stays when the list holds one file.
+    : items.length ? `${filter.suggestions && byPath.size === 1 ? bulk(items[0].path, (view.suggestionRows ?? []).filter(s => s.path === items[0].path)) : ''}${items.map(item => item.html).join('')}` : '';
   const comments = `<section class="section" aria-label="Review">
     <div class="section-title review-bar">${counts}<span class="title-actions">${small('newComment', 'Comment', { icon: 'commentAdd', disabled: !view.activePath, title: 'Comment on the selected text' })}</span></div>
-    <div class="filter-row"><div class="segmented" role="group" aria-label="Show">${action('toggleComments', 'Current file', { className: 'segment', attrs: `data-value="current" aria-pressed="${!view.allComments}"` })}${action('toggleComments', 'All files', { className: 'segment', attrs: `data-value="all" aria-pressed="${!!view.allComments}"` })}</div>${highlightSwitch}</div>${chips}
-    ${[...byPath].map(([path, group]) => `${view.allComments || byPath.size > 1 ? `<div class="file-heading">${icon('file')}${escape(path)}</div>` : ''}${filter.suggestions ? bulk(path, (view.suggestionRows ?? []).filter(s => s.path === path)) : ''}${group.map(item => item.html).join('')}`).join('') || `<p class="muted">${!view.activePath && !view.allComments ? 'Open a source file or select All files.' : all.length ? 'Nothing matches the chosen kinds. Turn on another one above.' : 'No comments or suggestions in this view.'}</p>`}
+    <div class="filter-row"><div class="segmented" role="group" aria-label="Show">${action('toggleComments', 'Current file', { className: 'segment', attrs: `data-value="current" aria-pressed="${!view.allComments}"` })}${action('toggleComments', 'All files', { className: 'segment', attrs: `data-value="all" aria-pressed="${!!view.allComments}"` })}</div><span class="list-tools">${sortMenu}${authorMenu}</span>${highlightSwitch}</div>${chips}
+    ${listItems || `<p class="muted">${!view.activePath && !view.allComments ? 'Open a source file or select All files.' : all.length ? 'Nothing matches the chosen kinds. Turn on another one above.' : chosenAuthor ? `No comments or suggestions from ${escape(chosenAuthor.name)} in this view.` : 'No comments or suggestions in this view.'}</p>`}
   </section>`;
   const syncInfo = `<div class="sync-pane">
     <div class="freshness" role="status">${icon('clock')}<span>${escape(view.freshness ?? 'Remote state not checked')}${view.checkedAt ? `<br>${view.interval === 'live' ? 'Last update' : 'Last checked'} ` + escape(new Date(view.checkedAt).toLocaleTimeString()) : ''}</span></div>
@@ -422,9 +487,12 @@ document.addEventListener('pointerdown',e=>{if(e.button!==0)return;const b=e.tar
 function release(){if(!pressed)return;released=pressed;pressed=undefined;api.postMessage({type:'release',seq:released.seq,lost:!released.b.isConnected});setTimeout(flush,0);}
 document.addEventListener('pointerup',release,true);document.addEventListener('pointercancel',release,true);
 function flush(){clearTimeout(holdTimer);const held=pressed&&Date.now()-pressed.at;if(held<1000){holdTimer=setTimeout(flush,1000-held);return;}const html=heldHtml;heldHtml=undefined;if(html!==undefined)render(html);}
-document.addEventListener('toggle',e=>{if(e.target.matches('details[data-section]')){remembered[e.target.dataset.section]=e.target.open;api.setState(remembered);}},true);
-document.addEventListener('click',e=>{const replies=e.target.closest('.card-replies>summary')?.parentElement;if(replies)toggleText(replies.dataset.section.slice(8),!replies.open);const b=e.target.closest('button');if(b&&b.closest('summary'))e.preventDefault();const p=released&&b&&released.b===b?released:undefined;released=undefined;if(p&&!p.retry&&(e.detail>1||p.count>1)){api.postMessage({type:'click-extra',seq:p.seq});return;}if(!b||b.disabled||e.detail>1&&!p?.retry)return;const press=p?.seq;if(b.dataset.textToggle)toggleText(b.dataset.textToggle,b.getAttribute('aria-expanded')!=='true');else if(b.dataset.tab)selectTab(b.dataset.tab);else if(b.dataset.command==='reply')reply(b.dataset.value,press);else if(b.dataset.command)api.postMessage({command:b.dataset.command,path:b.dataset.path,preview:b.dataset.preview,value:b.dataset.value,message:b.dataset.message,revision:b.dataset.revision,press});else if(b.dataset.id)api.postMessage({id:b.dataset.id,press});});
-document.addEventListener('keydown',e=>{const t=e.target;if(t.matches?.('[data-tab]')&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){const all=[...document.querySelectorAll('[data-tab]')];e.preventDefault();selectTab(all[(all.indexOf(t)+(e.key==='ArrowRight'?1:all.length-1))%all.length].dataset.tab,true);return;}if(t.matches?.('textarea[data-reply]')&&e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();reply(t.dataset.reply);}});
+document.addEventListener('toggle',e=>{if(e.target.matches('details[data-section]')){remembered[e.target.dataset.section]=e.target.open;api.setState(remembered);}if(e.target.matches('details[data-menu]')&&e.target.open)closeMenus(e.target);},true);
+// The list's sort and author menus: one open at a time; a click elsewhere or Escape closes them, and a choice closes its menu and keeps focus on its button.
+function closeMenus(except){document.querySelectorAll('details[data-menu][open]').forEach(d=>{if(d!==except)d.open=false;});}
+document.addEventListener('click',e=>{closeMenus(e.target.closest?.('details[data-menu]'));},true);
+document.addEventListener('click',e=>{const replies=e.target.closest('.card-replies>summary')?.parentElement;if(replies)toggleText(replies.dataset.section.slice(8),!replies.open);const b=e.target.closest('button');if(b&&b.closest('summary'))e.preventDefault();const p=released&&b&&released.b===b?released:undefined;released=undefined;if(p&&!p.retry&&(e.detail>1||p.count>1)){api.postMessage({type:'click-extra',seq:p.seq});return;}if(!b||b.disabled||e.detail>1&&!p?.retry)return;const press=p?.seq;const menu=b.closest('details[data-menu]');if(menu){menu.open=false;menu.querySelector('summary')?.focus();}if(b.dataset.textToggle)toggleText(b.dataset.textToggle,b.getAttribute('aria-expanded')!=='true');else if(b.dataset.tab)selectTab(b.dataset.tab);else if(b.dataset.command==='reply')reply(b.dataset.value,press);else if(b.dataset.command)api.postMessage({command:b.dataset.command,path:b.dataset.path,preview:b.dataset.preview,value:b.dataset.value,message:b.dataset.message,revision:b.dataset.revision,press});else if(b.dataset.id)api.postMessage({id:b.dataset.id,press});});
+document.addEventListener('keydown',e=>{const t=e.target,menu=t.closest?.('details[data-menu]');if(e.key==='Escape'){const open=menu?.open?menu:document.querySelector('details[data-menu][open]');if(open){e.preventDefault();open.open=false;open.querySelector('summary')?.focus();return;}}if(menu&&(e.key==='ArrowDown'||e.key==='ArrowUp')){const items=[...menu.querySelectorAll('.menu-item:not(:disabled)')],down=e.key==='ArrowDown',at=items.indexOf(t);if(!items.length)return;e.preventDefault();menu.open=true;items[at<0?(down?0:items.length-1):(at+(down?1:items.length-1))%items.length].focus();return;}if(t.matches?.('[data-tab]')&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){const all=[...document.querySelectorAll('[data-tab]')];e.preventDefault();selectTab(all[(all.indexOf(t)+(e.key==='ArrowRight'?1:all.length-1))%all.length].dataset.tab,true);return;}if(t.matches?.('textarea[data-reply]')&&e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();reply(t.dataset.reply);}});
 document.addEventListener('input',e=>{if(e.target.matches('textarea[data-reply]'))e.target.setCustomValidity('');});
 document.addEventListener('change',e=>{if(e.target.matches('[data-interval]'))api.postMessage({command:'setCheckInterval',value:e.target.value==='live'?'live':Number(e.target.value)});});
 window.addEventListener('message',e=>{
@@ -433,14 +501,16 @@ window.addEventListener('message',e=>{
  heldHtml=undefined;render(e.data.html);
 });
 function render(html){
- const focused=document.hasFocus(),active=document.activeElement,textToggle=active?.dataset?.textToggle,key=active?.dataset?.command,id=active?.dataset?.id,path=active?.dataset?.path,value=active?.dataset?.value,interval=active?.hasAttribute('data-interval'),activeTab=active?.dataset?.tab,section=active?.tagName==='SUMMARY'?active.parentElement?.dataset?.section:undefined,scroll=window.scrollY,detailScroll=document.querySelector('.detail-col')?.scrollTop;
+ const focused=document.hasFocus(),active=document.activeElement,textToggle=active?.dataset?.textToggle,key=active?.dataset?.command,id=active?.dataset?.id,path=active?.dataset?.path,value=active?.dataset?.value,interval=active?.hasAttribute('data-interval'),activeTab=active?.dataset?.tab,section=active?.tagName==='SUMMARY'?active.parentElement?.dataset?.section:undefined,menu=active?.closest?.('details[data-menu]')?.dataset.menu,openMenu=document.querySelector('details[data-menu][open]')?.dataset.menu,scroll=window.scrollY,detailScroll=document.querySelector('.detail-col')?.scrollTop;
  // Unsent reply text, its caret and focus survive re-rendering.
  const typed=[...document.querySelectorAll('textarea[data-reply]')].filter(t=>t.value).map(t=>({id:t.dataset.reply,value:t.value,active:t===active,start:t.selectionStart,end:t.selectionEnd,rows:t.rows}));
  document.getElementById('project').innerHTML=html;restoreDetails();restoreTab();
+ // A menu left open stays open through an update; the focus returns to it, or to its button.
+ const menuEl=name=>name&&document.querySelector('details[data-menu="'+name+'"]');if(menuEl(openMenu))menuEl(openMenu).open=true;
  for(const t of typed){const box=document.querySelector('textarea[data-reply="'+CSS.escape(t.id)+'"]');if(!box)continue;box.value=t.value;if(t.active&&focused){box.focus({preventScroll:true});box.setSelectionRange(t.start,t.end);}}
  const detail=document.querySelector('.detail-col');if(detail&&detailScroll!==undefined)detail.scrollTop=detailScroll;
  if(typed.some(t=>t.active))return window.scrollTo(0,scroll);
- const next=textToggle?document.querySelector('[data-text-toggle="'+CSS.escape(textToggle)+'"]'):activeTab?document.querySelector('[data-tab="'+activeTab+'"]'):section?[...document.querySelectorAll('details[data-section]')].find(d=>d.dataset.section===section)?.querySelector('summary'):interval?document.querySelector('[data-interval]'):[...document.querySelectorAll('button')].find(b=>id?b.dataset.id===id:key&&b.dataset.command===key&&b.dataset.path===path&&b.dataset.value===value);
+ const next=menu&&!key?menuEl(menu)?.querySelector('summary'):textToggle?document.querySelector('[data-text-toggle="'+CSS.escape(textToggle)+'"]'):activeTab?document.querySelector('[data-tab="'+activeTab+'"]'):section?[...document.querySelectorAll('details[data-section]')].find(d=>d.dataset.section===section)?.querySelector('summary'):interval?document.querySelector('[data-interval]'):[...document.querySelectorAll('button')].find(b=>id?b.dataset.id===id:key&&b.dataset.command===key&&b.dataset.path===path&&b.dataset.value===value);
  if(focused)next?.focus({preventScroll:true});window.scrollTo(0,scroll);
 }
 api.postMessage({ready:true});

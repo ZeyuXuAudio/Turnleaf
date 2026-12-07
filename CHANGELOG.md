@@ -2,6 +2,17 @@
 
 All notable user-facing changes to Turnleaf are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- The Review tab can order its list by time: the new **Sort** icon next to **Highlights** offers **Place in the text** (by file, then line, as before), **Created** and **Last reply**, newest first. In an order by time each card names its file next to the line. See [The Review tab](docs/guide/comments.md#the-review-tab).
+- The new **Author** icon next to it shows one author's comments and suggestions, in the list and in the editor, with the number of each for every author. Its icon shows the chosen author's initials, and **Accept all** and **Reject all** then decide only that author's suggestions.
+
+### Changed
+
+- **Turnleaf: Filter Threads by Author** now matches the author who started a comment, not everyone who replied in it; it also filters suggestions, and the choice is kept for the workspace.
+
 ## 0.10.10
 
 ### Added
