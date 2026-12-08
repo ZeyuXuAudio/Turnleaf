@@ -154,6 +154,10 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
   // workspace with the project it was made in, so linking another project starts with all authors.
   let authorChoice = context.workspaceState.get<{ projectId?: string; key: string; name: string }>('turnleaf.reviewAuthor');
   const chosenAuthor = () => authorChoice && authorChoice.projectId === config().get<string>('projectId') ? authorChoice : undefined;
+  // The Review search narrows the panel's list only. Kept in memory with the project it was typed in,
+  // so a reload or linking another project starts without one.
+  let searchChoice: { projectId?: string; query: string } | undefined;
+  const reviewSearch = () => searchChoice && searchChoice.projectId === config().get<string>('projectId') ? searchChoice.query : undefined;
   // While the window is in the background, a paused live connection is not
   // replaced by polling; checks resume when the window regains focus.
   const poller = new RemotePoller(() => paused ? Promise.resolve(true) : host.background(checkRemote), error => {
@@ -1089,7 +1093,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     return { name: inspection?.projectName ?? projectData.observed?.projectName ?? service?.projectId, server: config().get<string>('baseUrl'), files: service?.paths ?? config().get<string[]>('trackedFiles', []), state: stateLabel(), fetchedAt: inspection?.fetchedAt, writes: writes(), activePath: path, rows: visible, reviews, connected: session === 'valid', checking, linked: !!config().get<string>('projectId'), busy: host.isBusy(), interval: liveEnabled() ? 'live' : config().get('remoteCheckInterval', 10), live: !!live, checkedAt, freshness, recovery: !!cache.localApply, allComments, drafts: projectData.pending.map(draft => ({ id: draft.id, kind: draft.kind, path: draft.path, threadId: draft.threadId, text: draft.text, uncertain: draft.uncertain, ...draftPlace(draft),
         ...(unplacedDrafts.has(draft.id) || draft.kind === 'createThread' && standing?.blocked?.draftId === draft.id) && { unplaced: true }, ...draft.change && { suggestion: { kind: draft.change.kind, text: draft.change.text } } })),
       version: context.extension.packageJSON.version, suggestionRows: suggestionRows.filter(s => (allComments || s.path === path) && (!chosen || authorKey(s) === chosen.key)),
-      reviewSort, reviewAuthor: chosen?.key, reviewAuthors: reviewAuthors(rows, suggestionRows, chosen),
+      reviewSort, reviewAuthor: chosen?.key, reviewAuthors: reviewAuthors(rows, suggestionRows, chosen), reviewSearch: reviewSearch(),
       outgoing: outgoingView(), undo: undoView(), undoLatest: lastSent && note === lastSent.note && !undoing && !p ? lastSent.id : undefined,
       detail: panel ? threadDetail(rows.find(r => r.thread.id === selectedThread)) : undefined,
       openComments: rows.filter(r => !r.thread.resolved).length, suggestions: inspection?.docs.reduce((n, d) => n + d.changes.length, 0) ?? 0, selectedThread, highlightComments, outlineMarkers: markers.enabled(), userId: inspection?.userId, reviewFilter, reviewFiles: reviewFilesOn(), commentMarkers: commentMarkerSetting(), deletionDisplay: deletionDisplaySetting(),
@@ -1216,7 +1220,7 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
       const pressedCommand = typeof message?.command === 'string' ? message.command : typeof message?.id === 'string' ? 'openThread' : '';
       const tag = { turnleafPress: true, surface, ...(() => { const press = presses.command(surface, localSeq(message?.press), pressedCommand); return press === undefined ? {} : { seq: press }; })() };
       if (typeof message?.id === 'string' && rows.some(r => r.thread.id === message.id)) void vscode.commands.executeCommand('turnleaf.openThread', message.id, tag);
-      if (['signIn', 'signInWithCookie', 'signOut', 'linkProject', 'openWalkthrough', 'configureFiles', 'enableWrites', 'refreshComments', 'pull', 'push', 'send', 'saveAll', 'openOutgoingDiff', 'undoSend', 'sendUndo', 'cancelUndo', 'sendReviewed', 'applyReviewed', 'applyAndReview', 'openPreviewDiff', 'cancelPreview', 'resolveConflict', 'useResolution', 'useRemoteVersion', 'keepLocalVersion', 'reviewDetails', 'recoverLocalApply', 'checkRemote', 'setCheckInterval', 'setSendCheck', 'toggleComments', 'toggleHighlights', 'toggleOutlineMarkers', 'showReviewPanel', 'openOverleaf', 'showSyncHistory', 'openReviewFiles', 'toggleReviewFiles', 'toggleReviewFilter', 'setReviewSort', 'setReviewAuthor', 'setCommentMarkers', 'setDeletionDisplay', 'editDraft', 'discardDraft', 'reattachDraft', 'newComment', 'reply', 'resolve', 'reopen', 'openThread', 'openSuggestion', 'acceptChange', 'rejectChange', 'acceptAllChanges', 'rejectAllChanges', 'acceptAuthorChanges', 'rejectAuthorChanges', 'decideAuthorChanges', 'editMessage', 'deleteMessage'].includes(message?.command)) void vscode.commands.executeCommand(`turnleaf.${message.command}`, { path: message.path, preview: message.preview, value: message.value, ...typeof message.text === 'string' && { text: message.text }, ...typeof message.message === 'string' && { message: message.message }, ...typeof message.revision === 'string' && { revision: message.revision } }, tag);
+      if (['signIn', 'signInWithCookie', 'signOut', 'linkProject', 'openWalkthrough', 'configureFiles', 'enableWrites', 'refreshComments', 'pull', 'push', 'send', 'saveAll', 'openOutgoingDiff', 'undoSend', 'sendUndo', 'cancelUndo', 'sendReviewed', 'applyReviewed', 'applyAndReview', 'openPreviewDiff', 'cancelPreview', 'resolveConflict', 'useResolution', 'useRemoteVersion', 'keepLocalVersion', 'reviewDetails', 'recoverLocalApply', 'checkRemote', 'setCheckInterval', 'setSendCheck', 'toggleComments', 'toggleHighlights', 'toggleOutlineMarkers', 'showReviewPanel', 'openOverleaf', 'showSyncHistory', 'openReviewFiles', 'toggleReviewFiles', 'toggleReviewFilter', 'setReviewSort', 'setReviewAuthor', 'setReviewSearch', 'setCommentMarkers', 'setDeletionDisplay', 'editDraft', 'discardDraft', 'reattachDraft', 'newComment', 'reply', 'resolve', 'reopen', 'openThread', 'openSuggestion', 'acceptChange', 'rejectChange', 'acceptAllChanges', 'rejectAllChanges', 'acceptAuthorChanges', 'rejectAuthorChanges', 'decideAuthorChanges', 'editMessage', 'deleteMessage'].includes(message?.command)) void vscode.commands.executeCommand(`turnleaf.${message.command}`, { path: message.path, preview: message.preview, value: message.value, ...typeof message.text === 'string' && { text: message.text }, ...typeof message.message === 'string' && { message: message.message }, ...typeof message.revision === 'string' && { revision: message.revision } }, tag);
     };
     viewListeners.set(surface, handle);
     context.subscriptions.push(webview.onDidReceiveMessage(handle));
@@ -1294,6 +1298,12 @@ export function installWorkspace(context: vscode.ExtensionContext, host: Host) {
     }
     await draw(); renderPanel();
   }
+  // The search changes the panel only; the editor shows the same comments.
+  register('setReviewSearch', async arg => {
+    if (typeof arg?.value !== 'string') return;
+    const query = arg.value.slice(0, 200);
+    searchChoice = query ? { projectId: config().get<string>('projectId'), query } : undefined; renderPanel();
+  }, 'quiet');
   register('setReviewAuthor', async arg => { if (typeof arg?.value === 'string') await chooseAuthor(arg.value || undefined); }, 'quiet');
   register('setCommentMarkers', async arg => {
     if (!commentMarkerChoices.includes(arg?.value)) return;

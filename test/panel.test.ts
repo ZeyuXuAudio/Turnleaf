@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDocument } from 'htmlparser2';
 import { Element, isTag, NodeWithChildren } from 'domhandler';
-import { projectContent, projectPanel, ProjectView, OutgoingView, reviewFilterDefault, matchesThreadFilter, matchesSuggestionFilter, reviewAuthors, threadAuthorKey, authorCounts } from '../src/extension/panel';
+import { projectContent, projectPanel, ProjectView, OutgoingView, reviewFilterDefault, matchesThreadFilter, matchesSuggestionFilter, reviewAuthors, threadAuthorKey, authorCounts, searchWords, matchesSearch, marked } from '../src/extension/panel';
 import { historyPage } from '../src/extension/history';
 import { shortDateTime } from '../src/extension/format';
 
@@ -559,4 +559,64 @@ test('waiting comment changes put the blocking one first, link to their place an
   const row = elements(projectContent(view({ drafts: [drafts[0]], outgoing: out({ files: [], comments: [{ id: 'fine', draftId: 'fine', threadId: 't1', path: 'main.tex', line: 4, label: 'Reply' }], places: { fine: { command: 'openThread', value: 't1' } } }) })));
   const link = row.find(n => n.attribs.class === 'place-link')!;
   assert.equal((link.parent as any)?.name, 'summary', 'The row head links to its place'); assert.equal(link.attribs['data-value'], 't1');
+});
+
+test('the Review search folds case and accents, needs every word and marks each match', () => {
+  assert.deepEqual(searchWords('  Colour  CAFÉ colour '), ['colour', 'cafe']);
+  assert.deepEqual(searchWords(''), []); assert.deepEqual(searchWords(undefined), []);
+  assert(matchesSearch(['Use the same Colour scale', 'Anna Weber'], searchWords('colour anna')), 'Words may be in different texts');
+  assert(!matchesSearch(['Use the same colour scale'], searchWords('colour anna')), 'Every word must match');
+  assert(matchesSearch(['Résumé of the café'], searchWords('resume CAFE')), 'Accents and case are ignored');
+  assert(matchesSearch([undefined, ''], []), 'No words match everything');
+  assert.equal(marked('A Café, a cafe', searchWords('cafe')), 'A <mark>Café</mark>, a <mark>cafe</mark>', 'The original text is marked, accents kept');
+  assert.equal(marked('<b>colour</b> & co', searchWords('colour')), '&lt;b&gt;<mark>colour</mark>&lt;/b&gt; &amp; co', 'Text is escaped around the marks');
+  assert.equal(marked('abcdef', searchWords('abc cde')), '<mark>abcde</mark>f', 'Overlapping matches join');
+  assert.equal(marked('e\u0301te', searchWords('ete')), '<mark>e\u0301te</mark>', 'A combining accent stays inside its mark');
+  assert.equal(marked('plain', []), 'plain');
+});
+
+test('the Review search narrows the list and the chips, marks matches and leaves out Accept all', () => {
+  const message = (id: string, author: string, text: string) => ({ id, author, text });
+  const thread = (id: string, line: number, excerpt: string, messages: ReturnType<typeof message>[], resolved = false) => ({ path: 'main.tex', docId: 'd', line, excerpt, anchor: { label: 'unchanged', ranges: [] }, thread: { id, resolved, messages } }) as any;
+  const rows = [
+    thread('t1', 4, 'the old palette', [message('a', 'Anna Weber', 'Use the same colour scale as in Figure 3.')]),
+    thread('t2', 8, 'dataset', [message('b', 'Ben Ito', 'Cite the dataset paper.')]),
+    thread('t3', 12, 'table', [message('c', 'Carla Diaz', 'Is this table needed?'), message('d', 'Anna Weber', 'Keep it; the colour coding helps.'), message('e', 'Ben Ito', 'Agreed.')]),
+    thread('t4', 16, 'colour bar', [message('f', 'Ben Ito', 'Move this up.')]),
+    thread('t5', 20, '', [message('g', 'Ben Ito', 'Colour typo here.')], true),
+  ];
+  const s = (id: string, text: string, author = 'Anna Weber') => ({ id, path: 'main.tex', line: 30, pos: 1, kind: 'insert' as const, text, author });
+  const suggestionRows = [s('s1', 'with a consistent colour map'), s('s2', 'very'), s('s3', 'also')];
+  const base = { activePath: 'main.tex', rows, suggestionRows, reviewFilter: { ...reviewFilterDefault, resolved: true } };
+  const plain = elements(projectContent(view(base)));
+  assert(command(plain, 'acceptAllChanges'), 'Accept all without a search');
+  const row = plain.find(n => n.attribs.class === 'search-row')!;
+  assert.equal(row.attribs.hidden, '', 'The box is hidden without a search');
+  assert.equal(plain.find(n => n.attribs['data-search'] === 'toggle')!.attribs.class, 'icon-button search-toggle');
+
+  const html = projectContent(view({ ...base, reviewSearch: 'Colour' })), nodes = elements(html);
+  const cards = nodes.filter(n => n.name === 'article');
+  assert.deepEqual(cards.map(c => text(c).match(/L\d+/)?.[0]), ['L4', 'L12', 'L16', 'L20', 'L30'], 'Threads with a match in any message or the commented text, and matching suggestions');
+  const chips = nodes.filter(n => n.attribs.class === 'filter-chip').map(n => text(n));
+  assert.deepEqual(chips, ['Open3', 'Resolved1', 'Suggestions1', 'Going out0'], 'The chips count the matches');
+  assert.match(html, /<span class="summary-counts">.*4 open/, 'The counts at the top stay those of the project');
+  assert(!command(nodes, 'acceptAllChanges') && !command(nodes, 'rejectAllChanges'), 'No Accept all or Reject all while searching');
+  assert.equal(nodes.find(n => n.attribs.class === 'search-row')!.attribs.hidden, undefined, 'The box shows while it holds text');
+  assert.equal(nodes.find(n => n.attribs['data-review-search'] !== undefined)!.attribs.value, 'Colour');
+  assert.equal(nodes.find(n => n.attribs['data-search'] === 'toggle')!.attribs.class, 'icon-button search-toggle active');
+  assert.match(html, /Use the same <mark>colour<\/mark> scale/); assert.match(html, /<mark>Colour<\/mark> typo/); assert.match(html, /consistent <mark>colour<\/mark> map/);
+  // A match in an older reply takes the newest reply's place under the first message.
+  const t3 = cards[1], shownReply = t3.children.find(n => isTag(n) && n.attribs.class === 'card-reply') as Element;
+  assert.match(text(shownReply), /Keep it; the colour coding helps\./); assert.match(text(shownReply), /reply 1 of 2/);
+  // A match only in the commented text shows that text on the card.
+  const quote = elements(html).find(n => n.attribs.class === 'card-quote commented')!;
+  assert.equal(text(quote), 'colour bar'); assert.match(html, /<mark>colour<\/mark> bar/);
+  assert.equal(elements(html).filter(n => n.attribs.class === 'card-quote commented').length, 1, 'Only where the commented text matched');
+
+  const latest = projectContent(view({ ...base, reviewSearch: 'agreed' }));
+  assert.doesNotMatch(latest, /reply \d of/, 'The newest reply stays when it matches');
+  assert.match(projectContent(view({ ...base, reviewSearch: 'zebra <b>' })), /Nothing in this view matches “zebra &lt;b&gt;”\./);
+  assert.match(projectContent(view({ ...base, reviewSearch: 'colour anna' })), /Use the same <mark>colour<\/mark>/, 'Several words: all must match');
+  assert.equal(elements(projectContent(view({ ...base, reviewSearch: 'colour anna' }))).filter(n => n.name === 'article').length, 3);
+  assert.equal(elements(projectContent(view({ ...base, reviewSearch: '   ' }))).filter(n => n.name === 'article').length, 8, 'Spaces alone do not filter');
 });

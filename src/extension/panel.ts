@@ -135,6 +135,8 @@ export interface ProjectView {
   reviewAuthor?: string;
   /** Everyone the author menu offers. */
   reviewAuthors?: ReviewAuthor[];
+  /** The Review list's search text: the list shows only the comments and suggestions that hold every word. */
+  reviewSearch?: string;
   /** Where comment markers go with word wrap on (`turnleaf.commentMarkers`): an icon after the commented text (the default), below the paragraph (none when no blank line follows) or on the commented line. */
   commentMarkers?: CommentMarkers;
   /** How suggested deletions are drawn in the editor (`turnleaf.deletionDisplay`). */
@@ -149,8 +151,45 @@ export interface ProjectView {
   detail?: ThreadDetail;
 }
 const escape = (text: string) => text.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]!));
+/**
+ * Text folded for the Review search (lower case, accents dropped), one character at a time, with the
+ * span of the original text each folded character came from, so a match can be marked in the original.
+ */
+function folded(text: string): { text: string; starts: number[]; ends: number[] } {
+  let out = ''; const starts: number[] = [], ends: number[] = [];
+  for (let at = 0; at < text.length;) {
+    const char = String.fromCodePoint(text.codePointAt(at)!), fold = char.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+    for (let n = 0; n < fold.length; n++) { starts.push(at); ends.push(at + char.length); }
+    out += fold; at += char.length;
+  }
+  return { text: out, starts, ends };
+}
+/** The words of a Review search, folded; an item matches when its texts hold every word. */
+export const searchWords = (query: string | undefined): string[] => [...new Set(folded(query ?? '').text.split(/\s+/).filter(Boolean))];
+export const matchesSearch = (texts: (string | undefined)[], words: string[]): boolean => {
+  if (!words.length) return true;
+  const hay = texts.filter((t): t is string => !!t).map(t => folded(t).text).join('\n');
+  return words.every(word => hay.includes(word));
+};
+/** The text, escaped, with every match of the search words marked. */
+export function marked(text: string, words: string[]): string {
+  if (!words.length || !text) return escape(text);
+  const f = folded(text), spans: [number, number][] = [];
+  for (const word of words) for (let at = f.text.indexOf(word); at >= 0; at = f.text.indexOf(word, at + 1)) spans.push([f.starts[at], f.ends[at + word.length - 1]]);
+  spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let html = '', pos = 0;
+  for (const [start, end] of spans) {
+    if (end <= pos) continue;
+    const from = Math.max(start, pos);
+    // A span that touches the previous mark extends it.
+    if (from === pos && html.endsWith('</mark>')) html = html.slice(0, -7) + escape(text.slice(pos, end)) + '</mark>';
+    else html += escape(text.slice(pos, from)) + `<mark>${escape(text.slice(from, end))}</mark>`;
+    pos = end;
+  }
+  return html + escape(text.slice(pos));
+}
 const draftLabels: Record<string, string> = { createThread: 'New comment', reply: 'Reply', editMessage: 'Edit message', deleteMessage: 'Delete message', deleteThread: 'Delete thread', resolve: 'Resolve thread', reopen: 'Reopen thread', acceptChange: 'Accept suggestion', rejectChange: 'Reject suggestion' };
-const suggestionText = (s: { kind: 'insert' | 'delete'; text: string }, length = 80) => `${s.kind === 'insert' ? 'Added' : 'Deleted'}: <span class="${s.kind === 'insert' ? 'added' : 'removed strike'}">${escape(clip(s.text.replace(/\n/g, '⏎'), length))}</span>`;
+const suggestionText = (s: { kind: 'insert' | 'delete'; text: string }, length = 80, words: string[] = []) => `${s.kind === 'insert' ? 'Added' : 'Deleted'}: <span class="${s.kind === 'insert' ? 'added' : 'removed strike'}">${marked(clip(s.text.replace(/\n/g, '⏎'), length), words)}</span>`;
 const commandIcons: Record<string, Icon> = {
   pull: 'down', applyReviewed: 'down', send: 'up', sendUndo: 'up',
   checkRemote: 'refresh', openOverleaf: 'external', showReviewPanel: 'expand',
@@ -343,23 +382,33 @@ export function projectContent(view: ProjectView, surface: Surface = 'sidebar'):
   const own = (message: ReviewRow['thread']['messages'][number]) => !!view.userId && message.authorId === view.userId && !!message.id && !message.id.startsWith('draft:');
   const messageActions = (row: ReviewRow, message: ReviewRow['thread']['messages'][number]) => own(message)
     ? `${compact('editMessage', 'Edit your comment', 'edit', `data-value="${escape(row.thread.id)}" data-message="${escape(message.id!)}"`)}${compact('deleteMessage', 'Delete your comment on send', 'trash', `data-value="${escape(row.thread.id)}" data-message="${escape(message.id!)}"`)}` : '';
+  // The Review search: only items that hold every word are listed, with each match marked.
+  const query = view.reviewSearch ?? '', searchTerms = searchWords(query), searching = searchTerms.length > 0;
+  const threadTexts = (row: ReviewRow) => [row.path, row.excerpt, ...row.thread.messages.flatMap(m => [m.author, m.text])];
+  const suggestionTexts = (s: SuggestionRow) => [s.path, s.author, s.text];
   // A list ordered by time across files names the file on each card instead of under a file heading.
-  const lineChip = (row: ReviewRow, withPath = false) => { const where = withPath ? `${escape(row.path)} · ` : '';
+  const lineChip = (row: ReviewRow, withPath = false) => { const where = withPath ? `${marked(row.path, searchTerms)} · ` : '';
     return !row.line ? `<span class="chip">${where}Unplaced</span>` : textGone(row.anchor.label)
       ? `<span class="chip" title="Where the text was before it was deleted">${where}near L${row.line}</span>` : `<span class="chip">${where}L${row.line}</span>`; };
   const goneText = (row: ReviewRow) => textGone(row.anchor.label) && row.excerpt ? row.excerpt + (row.excerpt.length >= 80 ? '…' : '') : '';
   const threadCard = (row: ReviewRow, withPath = false) => {
-    const first = row.thread.messages[0], replies = row.thread.messages.length - 1, latest = replies ? row.thread.messages[replies] : undefined;
-    const replyItem = (message: ReviewRow['thread']['messages'][number]) => `<button type="button" class="card-reply" data-id="${escape(row.thread.id)}" tabindex="-1"><span class="reply-head"><strong>${escape(message.author)}</strong><span class="meta">${escape(when(message.timestamp))}</span>${message.id?.startsWith('draft:') ? '<span class="badge pending">Pending send</span>' : ''}</span><span class="reply-text">${escape(message.text)}</span></button>`;
+    const messages = row.thread.messages, first = messages[0], replies = messages.length - 1;
+    const replyItem = (message: ReviewRow['thread']['messages'][number], note = '') => `<button type="button" class="card-reply" data-id="${escape(row.thread.id)}" tabindex="-1"><span class="reply-head"><strong>${marked(message.author, searchTerms)}</strong><span class="meta">${escape(when(message.timestamp))}${note}</span>${message.id?.startsWith('draft:') ? '<span class="badge pending">Pending send</span>' : ''}</span><span class="reply-text">${marked(message.text, searchTerms)}</span></button>`;
     // The newest reply under the first message, so the card shows where the discussion stands;
-    // the reply count unfolds every reply in full in its place.
-    const latestReply = latest ? replyItem(latest) : '';
-    const foot = replies ? `<details class="card-replies" data-section="replies:${escape(row.thread.id)}"><summary><span class="meta reply-count">${plural(replies, 'reply', 'replies')}</span>${badges(row)}</summary><div class="reply-list">${row.thread.messages.slice(1).map(replyItem).join('')}</div></details>`
+    // the reply count unfolds every reply in full in its place. While searching, a match in an
+    // older reply shows that reply instead, unless the newest one matches too.
+    const matching = searching ? messages.map((m, n) => n > 0 && matchesSearch([m.author, m.text], searchTerms) ? n : 0).filter(Boolean) : [];
+    const shown = matching.length && !matching.includes(replies) ? matching.at(-1)! : replies;
+    const latestReply = replies ? replyItem(messages[shown], shown < replies ? ` · reply ${shown} of ${replies}` : '') : '';
+    // The commented text is shown when the search found a word in it (and the card does not already show it as deleted).
+    const commented = searching && !goneText(row) && row.excerpt && matchesSearch([row.excerpt], searchTerms) ? row.excerpt + (row.excerpt.length >= 80 ? '…' : '') : '';
+    const foot = replies ? `<details class="card-replies" data-section="replies:${escape(row.thread.id)}"><summary><span class="meta reply-count">${plural(replies, 'reply', 'replies')}</span>${badges(row)}</summary><div class="reply-list">${messages.slice(1).map(m => replyItem(m)).join('')}</div></details>`
       : badges(row) ? `<div class="card-foot">${badges(row)}</div>` : '';
     return `<article class="card${view.selectedThread === row.thread.id ? ' selected' : ''}${row.thread.resolved ? ' resolved' : ''}">
-      <div class="card-head"><span class="avatar">${escape(initials(first?.author ?? '?'))}</span><button type="button" class="card-main" data-id="${escape(row.thread.id)}" aria-pressed="${view.selectedThread === row.thread.id}"><strong>${escape(first?.author ?? 'Unknown author')}</strong><span class="meta">${escape(when(first?.timestamp))}${when(first?.timestamp) ? ' · ' : ''}${lineChip(row, withPath)}</span></button>${resolveButton(row)}</div>
-      ${goneText(row) ? `<p class="card-quote gone" title="The text this comment was on">${escape(goneText(row))}</p>` : ''}
-      <button type="button" class="card-text" data-id="${escape(row.thread.id)}" tabindex="-1">${escape(first?.text ?? '')}</button>
+      <div class="card-head"><span class="avatar">${escape(initials(first?.author ?? '?'))}</span><button type="button" class="card-main" data-id="${escape(row.thread.id)}" aria-pressed="${view.selectedThread === row.thread.id}"><strong>${marked(first?.author ?? 'Unknown author', searchTerms)}</strong><span class="meta">${escape(when(first?.timestamp))}${when(first?.timestamp) ? ' · ' : ''}${lineChip(row, withPath)}</span></button>${resolveButton(row)}</div>
+      ${goneText(row) ? `<p class="card-quote gone" title="The text this comment was on">${marked(goneText(row), searchTerms)}</p>` : ''}
+      ${commented ? `<p class="card-quote commented" title="The commented text">${marked(commented, searchTerms)}</p>` : ''}
+      <button type="button" class="card-text" data-id="${escape(row.thread.id)}" tabindex="-1">${marked(first?.text ?? '', searchTerms)}</button>
       <button type="button" class="text-toggle" data-text-toggle="${escape(row.thread.id)}" aria-expanded="false" hidden>Show more</button>
       ${latestReply}
       ${foot}
@@ -372,8 +421,8 @@ export function projectContent(view: ProjectView, surface: Surface = 'sidebar'):
     return `<button type="button" class="icon-button decide ${decision}" data-command="${decision}Change" data-path="${escape(s.path)}" data-value="${escape(s.id)}" aria-pressed="${s.decision === decision}" aria-label="${label}" title="${label}"${view.busy ? ' disabled' : ''}>${icon(decision === 'accept' ? 'check' : 'close')}</button>`;
   };
   const suggestionCard = (s: SuggestionRow, withPath = false) => `<article class="card change ${s.kind}${s.decision ? ' decided' : ''}"><div class="card-head"><span class="avatar">${escape(initials(s.author))}</span>
-    <button type="button" class="card-main" data-command="openSuggestion" data-path="${escape(s.path)}" data-value="${s.pos}" aria-label="${escape(s.author)}: ${s.kind === 'insert' ? 'Added' : 'Deleted'} ${escape(clip(s.text.replace(/\n/g, '⏎'), 120))}. Line ${s.line}. Open suggestion"><strong>${escape(s.author)}</strong><span class="meta">${escape(when(s.timestamp))}${when(s.timestamp) ? ' · ' : ''}<span class="chip">${withPath ? `${escape(s.path)} · ` : ''}L${s.line}</span></span></button>${decideButton(s, 'accept')}${decideButton(s, 'reject')}</div>
-    <button type="button" class="card-text" data-command="openSuggestion" data-path="${escape(s.path)}" data-value="${s.pos}" tabindex="-1">${suggestionText(s)}</button>
+    <button type="button" class="card-main" data-command="openSuggestion" data-path="${escape(s.path)}" data-value="${s.pos}" aria-label="${escape(s.author)}: ${s.kind === 'insert' ? 'Added' : 'Deleted'} ${escape(clip(s.text.replace(/\n/g, '⏎'), 120))}. Line ${s.line}. Open suggestion"><strong>${marked(s.author, searchTerms)}</strong><span class="meta">${escape(when(s.timestamp))}${when(s.timestamp) ? ' · ' : ''}<span class="chip">${withPath ? `${marked(s.path, searchTerms)} · ` : ''}L${s.line}</span></span></button>${decideButton(s, 'accept')}${decideButton(s, 'reject')}</div>
+    <button type="button" class="card-text" data-command="openSuggestion" data-path="${escape(s.path)}" data-value="${s.pos}" tabindex="-1">${suggestionText(s, searching ? 600 : 80, searchTerms)}</button>
     ${s.decision ? `<div class="card-foot"><span class="badge pending">${s.decision === 'accept' ? 'Accept' : 'Reject'} on send</span></div>` : ''}</article>`;
   // A labelled switch: the editor highlights the selected review items, or none.
   const highlightSwitch = `<button type="button" class="switch" role="switch" data-command="toggleHighlights" aria-checked="${view.highlightComments !== false}" title="${view.highlightComments !== false ? 'Selected review items are highlighted in the editor. Click to hide the highlights.' : 'Review highlights are hidden in the editor. Click to show them.'}"${view.busy ? ' disabled' : ''}><span class="track" aria-hidden="true"><span class="thumb"></span></span>Highlights</button>`;
@@ -394,12 +443,13 @@ export function projectContent(view: ProjectView, surface: Surface = 'sidebar'):
   const withPath = sort !== 'place' && (!!view.allComments || paths.size > 1);
   type Item = { path: string; line: number; html: string; kinds: (keyof ReviewFilter)[]; created?: number; latest?: number };
   const filter = view.reviewFilter ?? reviewFilterDefault;
-  const all: Item[] = [...view.rows.map(row => {
+  // Chips count what the search leaves; the counts at the top stay those of the whole project.
+  const all: Item[] = [...view.rows.filter(row => matchesSearch(threadTexts(row), searchTerms)).map(row => {
       const created = time(row.thread.messages[0]?.timestamp), times = row.thread.messages.map(m => time(m.timestamp)).filter((at): at is number => at !== undefined);
       return { path: row.path, line: row.line || Number.MAX_SAFE_INTEGER, html: threadCard(row, withPath), created, latest: times.length ? Math.max(...times) : undefined,
         kinds: [row.thread.resolved ? 'resolved' as const : 'open' as const, ...pending.has(row.thread.id) ? ['outgoing' as const] : []] };
     }),
-    ...(view.suggestionRows ?? []).map(s => ({ path: s.path, line: s.line, html: suggestionCard(s, withPath), created: time(s.timestamp), latest: time(s.timestamp), kinds: ['suggestions' as const, ...s.decision ? ['outgoing' as const] : []] }))];
+    ...(view.suggestionRows ?? []).filter(s => matchesSearch(suggestionTexts(s), searchTerms)).map(s => ({ path: s.path, line: s.line, html: suggestionCard(s, withPath), created: time(s.timestamp), latest: time(s.timestamp), kinds: ['suggestions' as const, ...s.decision ? ['outgoing' as const] : []] }))];
   const byPlace = (a: Item, b: Item) => a.path.localeCompare(b.path) || a.line - b.line;
   const newest = (key: 'created' | 'latest') => (a: Item, b: Item) => (b[key] ?? -Infinity) - (a[key] ?? -Infinity) || byPlace(a, b);
   all.sort(sort === 'created' ? newest('created') : sort === 'lastReply' ? newest('latest') : byPlace);
@@ -419,14 +469,19 @@ export function projectContent(view: ProjectView, surface: Surface = 'sidebar'):
     chosenAuthor ? `<span class="avatar">${escape(initials(chosenAuthor.name))}</span>` : icon('person'),
     menuItem('setReviewAuthor', '', !chosenAuthor, icon('person'), 'All authors', '')
       + people.map(a => menuItem('setReviewAuthor', a.key, a.key === chosenAuthor?.key, `<span class="avatar">${escape(initials(a.name))}</span>`, a.name, authorCounts(a) + (sharedName(a) ? ` · ${a.key}` : ''), sharedName(a) ? `Overleaf user ${a.key}` : '')).join('')) : '';
+  // The search box opens from its icon and stays open while it holds text; Accept all and Reject all
+  // are left out while searching, so they never decide suggestions the list does not show.
+  const searchLabel = 'Search comments and suggestions';
+  const searchToggle = `<button type="button" class="icon-button search-toggle${searching ? ' active' : ''}" data-search="toggle" aria-label="${searchLabel}" title="${searchLabel}" aria-controls="review-search" aria-expanded="${!!query}">${icon('search')}</button>`;
+  const searchRow = `<div class="search-row" id="review-search" role="search"${query ? '' : ' hidden'}>${icon('search')}<input type="text" data-review-search value="${escape(query)}" placeholder="${searchLabel}" aria-label="${searchLabel}" maxlength="200" spellcheck="false" autocomplete="off"><button type="button" class="icon-button" data-search="clear" aria-label="Clear search" title="Clear search">${icon('close')}</button></div>`;
   const listItems = sort === 'place'
-    ? [...byPath].map(([path, group]) => `${view.allComments || byPath.size > 1 ? `<div class="file-heading">${icon('file')}${escape(path)}</div>` : ''}${filter.suggestions ? bulk(path, (view.suggestionRows ?? []).filter(s => s.path === path)) : ''}${group.map(item => item.html).join('')}`).join('')
+    ? [...byPath].map(([path, group]) => `${view.allComments || byPath.size > 1 ? `<div class="file-heading">${icon('file')}${marked(path, searchTerms)}</div>` : ''}${filter.suggestions && !searching ? bulk(path, (view.suggestionRows ?? []).filter(s => s.path === path)) : ''}${group.map(item => item.html).join('')}`).join('')
     // By time there are no file headings; the file's Accept all stays when the list holds one file.
-    : items.length ? `${filter.suggestions && byPath.size === 1 ? bulk(items[0].path, (view.suggestionRows ?? []).filter(s => s.path === items[0].path)) : ''}${items.map(item => item.html).join('')}` : '';
+    : items.length ? `${filter.suggestions && !searching && byPath.size === 1 ? bulk(items[0].path, (view.suggestionRows ?? []).filter(s => s.path === items[0].path)) : ''}${items.map(item => item.html).join('')}` : '';
   const comments = `<section class="section" aria-label="Review">
     <div class="section-title review-bar">${counts}<span class="title-actions">${small('newComment', 'Comment', { icon: 'commentAdd', disabled: !view.activePath, title: 'Comment on the selected text' })}</span></div>
-    <div class="filter-row"><div class="segmented" role="group" aria-label="Show">${action('toggleComments', 'Current file', { className: 'segment', attrs: `data-value="current" aria-pressed="${!view.allComments}"` })}${action('toggleComments', 'All files', { className: 'segment', attrs: `data-value="all" aria-pressed="${!!view.allComments}"` })}</div><span class="list-tools">${sortMenu}${authorMenu}</span>${highlightSwitch}</div>${chips}
-    ${listItems || `<p class="muted">${!view.activePath && !view.allComments ? 'Open a source file or select All files.' : all.length ? 'Nothing matches the chosen kinds. Turn on another one above.' : chosenAuthor ? `No comments or suggestions from ${escape(chosenAuthor.name)} in this view.` : 'No comments or suggestions in this view.'}</p>`}
+    <div class="filter-row"><div class="segmented" role="group" aria-label="Show">${action('toggleComments', 'Current file', { className: 'segment', attrs: `data-value="current" aria-pressed="${!view.allComments}"` })}${action('toggleComments', 'All files', { className: 'segment', attrs: `data-value="all" aria-pressed="${!!view.allComments}"` })}</div><span class="list-tools">${searchToggle}${sortMenu}${authorMenu}</span>${highlightSwitch}</div>${searchRow}${chips}
+    ${listItems || `<p class="muted">${!view.activePath && !view.allComments ? 'Open a source file or select All files.' : all.length ? 'Nothing matches the chosen kinds. Turn on another one above.' : searching ? `Nothing in this view matches “${escape(query.trim())}”.` : chosenAuthor ? `No comments or suggestions from ${escape(chosenAuthor.name)} in this view.` : 'No comments or suggestions in this view.'}</p>`}
   </section>`;
   const syncInfo = `<div class="sync-pane">
     <div class="freshness" role="status">${icon('clock')}<span>${escape(view.freshness ?? 'Remote state not checked')}${view.checkedAt ? `<br>${view.interval === 'live' ? 'Last update' : 'Last checked'} ` + escape(new Date(view.checkedAt).toLocaleTimeString()) : ''}</span></div>
@@ -445,9 +500,9 @@ export function projectContent(view: ProjectView, surface: Surface = 'sidebar'):
   if (surface === 'sidebar') return main;
   const d = view.detail;
   const detail = d ? `<div class="detail-head"><h2>${escape(d.row.path)} ${lineChip(d.row)}</h2><span class="title-actions">${badges(d.row)}${small(d.row.thread.resolved ? 'reopen' : 'resolve', d.row.thread.resolved ? 'Reopen on send' : 'Resolve on send', { icon: d.row.thread.resolved ? 'refresh' : 'check', attrs: `data-value="${escape(d.row.thread.id)}"` })}${small('openThread', 'Show in editor', { attrs: `data-value="${escape(d.row.thread.id)}"` })}</span></div>
-    ${d.anchorText ? `<blockquote class="anchor-quote">${escape(clip(d.anchorText, 400))}</blockquote>` : goneText(d.row) ? `<blockquote class="anchor-quote gone">${escape(goneText(d.row))}</blockquote>` : ''}
+    ${d.anchorText ? `<blockquote class="anchor-quote">${marked(clip(d.anchorText, 400), searchTerms)}</blockquote>` : goneText(d.row) ? `<blockquote class="anchor-quote gone">${marked(goneText(d.row), searchTerms)}</blockquote>` : ''}
     ${d.context.length ? `<pre class="context">${d.context.map(line => `<span class="${line.anchored ? 'anchored' : ''}"><span class="ln">${line.line}</span>${escape(line.text) || ' '}</span>`).join('')}</pre>` : ''}
-    <ol class="messages">${d.row.thread.messages.map(message => `<li><span class="avatar">${escape(initials(message.author))}</span><div class="message-body"><div class="message-head"><strong>${escape(message.author)}</strong><span class="meta">${escape(when(message.timestamp))}</span><span class="push-right">${messageActions(d.row, message)}</span></div><p>${escape(message.text)}</p></div></li>`).join('')}</ol>
+    <ol class="messages">${d.row.thread.messages.map(message => `<li><span class="avatar">${escape(initials(message.author))}</span><div class="message-body"><div class="message-head"><strong>${marked(message.author, searchTerms)}</strong><span class="meta">${escape(when(message.timestamp))}</span><span class="push-right">${messageActions(d.row, message)}</span></div><p>${marked(message.text, searchTerms)}</p></div></li>`).join('')}</ol>
     ${replyBox(d.row.thread.id, 3)}`
     : '<div class="empty"><p>Select a comment to read the whole thread here.</p><p class="muted">Replies and resolutions are saved locally and listed as going out until Send.</p></div>';
   return `<div class="layout"><div class="main-col">${main}</div><aside class="detail-col" aria-label="Selected thread">${detail}</aside></div>`;
@@ -474,6 +529,17 @@ function selectTab(id,focus){const bar=tabBar();if(!bar)return;const key=tabKey(
 // A new preview or a thread opened from the editor is shown in Review, whichever view is open.
 function restoreTab(){const bar=tabBar();if(!bar)return;const key=tabKey(bar),preview=bar.dataset.showPreview,thread=bar.dataset.showThread;if((preview&&preview!==remembered.seenPreview)||(thread&&thread!==remembered.seenThread))remembered[key]='review';remembered.seenPreview=preview;remembered.seenThread=thread;api.setState(remembered);showTab(remembered[key]||bar.dataset.firstTab);}
 restoreTab();
+// The Review search: the text goes to the extension 150 ms after typing stops, or at once on Enter. Until a
+// render shows the text last sent, a render keeps what was typed. The box shows while it holds text or was opened.
+let searchTimer,searchSent;
+const searchBox=()=>document.querySelector('[data-review-search]');
+function postSearch(){clearTimeout(searchTimer);searchTimer=undefined;const box=searchBox();if(!box)return;searchSent=box.value;api.postMessage({command:'setReviewSearch',value:box.value});}
+function showSearch(){const row=document.querySelector('.search-row'),box=searchBox();if(!row||!box)return;const open=!!box.value||!!remembered.searchOpen;row.hidden=!open;document.querySelector('[data-search="toggle"]')?.setAttribute('aria-expanded',open);}
+function openSearch(open){remembered.searchOpen=open;api.setState(remembered);const box=searchBox();if(!open&&box&&box.value){box.value='';postSearch();}showSearch();if(open)box?.focus();else document.querySelector('[data-search="toggle"]')?.focus();}
+// Typing in the box or clearing it keeps the box open; only its icon or Escape in an empty box closes it.
+function keepSearch(){if(!remembered.searchOpen){remembered.searchOpen=true;api.setState(remembered);}}
+function searchButton(kind){const box=searchBox();if(kind==='toggle')return openSearch(!!document.querySelector('.search-row')?.hidden);if(box){keepSearch();if(box.value){box.value='';postSearch();}box.focus();}}
+showSearch();
 function reply(id,press){const box=document.querySelector('textarea[data-reply="'+CSS.escape(id)+'"]'),text=box?.value.trim();if(!text){box?.focus();return;}if(text.length>20000){box.setCustomValidity('Keep replies under 20,000 characters.');box.reportValidity();return;}api.postMessage({command:'reply',value:id,text,press});box.value='';}
 // The press record: a press on a button that reaches the extension is reported on pointerdown, before any
 // filtering, so a press on a disabled button, an extra click of a double click and a click lost in a redraw
@@ -491,9 +557,9 @@ document.addEventListener('toggle',e=>{if(e.target.matches('details[data-section
 // The list's sort and author menus: one open at a time; a click elsewhere or Escape closes them, and a choice closes its menu and keeps focus on its button.
 function closeMenus(except){document.querySelectorAll('details[data-menu][open]').forEach(d=>{if(d!==except)d.open=false;});}
 document.addEventListener('click',e=>{closeMenus(e.target.closest?.('details[data-menu]'));},true);
-document.addEventListener('click',e=>{const replies=e.target.closest('.card-replies>summary')?.parentElement;if(replies)toggleText(replies.dataset.section.slice(8),!replies.open);const b=e.target.closest('button');if(b&&b.closest('summary'))e.preventDefault();const p=released&&b&&released.b===b?released:undefined;released=undefined;if(p&&!p.retry&&(e.detail>1||p.count>1)){api.postMessage({type:'click-extra',seq:p.seq});return;}if(!b||b.disabled||e.detail>1&&!p?.retry)return;const press=p?.seq;const menu=b.closest('details[data-menu]');if(menu){menu.open=false;menu.querySelector('summary')?.focus();}if(b.dataset.textToggle)toggleText(b.dataset.textToggle,b.getAttribute('aria-expanded')!=='true');else if(b.dataset.tab)selectTab(b.dataset.tab);else if(b.dataset.command==='reply')reply(b.dataset.value,press);else if(b.dataset.command)api.postMessage({command:b.dataset.command,path:b.dataset.path,preview:b.dataset.preview,value:b.dataset.value,message:b.dataset.message,revision:b.dataset.revision,press});else if(b.dataset.id)api.postMessage({id:b.dataset.id,press});});
-document.addEventListener('keydown',e=>{const t=e.target,menu=t.closest?.('details[data-menu]');if(e.key==='Escape'){const open=menu?.open?menu:document.querySelector('details[data-menu][open]');if(open){e.preventDefault();open.open=false;open.querySelector('summary')?.focus();return;}}if(menu&&(e.key==='ArrowDown'||e.key==='ArrowUp')){const items=[...menu.querySelectorAll('.menu-item:not(:disabled)')],down=e.key==='ArrowDown',at=items.indexOf(t);if(!items.length)return;e.preventDefault();menu.open=true;items[at<0?(down?0:items.length-1):(at+(down?1:items.length-1))%items.length].focus();return;}if(t.matches?.('[data-tab]')&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){const all=[...document.querySelectorAll('[data-tab]')];e.preventDefault();selectTab(all[(all.indexOf(t)+(e.key==='ArrowRight'?1:all.length-1))%all.length].dataset.tab,true);return;}if(t.matches?.('textarea[data-reply]')&&e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();reply(t.dataset.reply);}});
-document.addEventListener('input',e=>{if(e.target.matches('textarea[data-reply]'))e.target.setCustomValidity('');});
+document.addEventListener('click',e=>{const replies=e.target.closest('.card-replies>summary')?.parentElement;if(replies)toggleText(replies.dataset.section.slice(8),!replies.open);const b=e.target.closest('button');if(b&&b.closest('summary'))e.preventDefault();const p=released&&b&&released.b===b?released:undefined;released=undefined;if(p&&!p.retry&&(e.detail>1||p.count>1)){api.postMessage({type:'click-extra',seq:p.seq});return;}if(!b||b.disabled||e.detail>1&&!p?.retry)return;const press=p?.seq;const menu=b.closest('details[data-menu]');if(menu){menu.open=false;menu.querySelector('summary')?.focus();}if(b.dataset.textToggle)toggleText(b.dataset.textToggle,b.getAttribute('aria-expanded')!=='true');else if(b.dataset.tab)selectTab(b.dataset.tab);else if(b.dataset.search)searchButton(b.dataset.search);else if(b.dataset.command==='reply')reply(b.dataset.value,press);else if(b.dataset.command)api.postMessage({command:b.dataset.command,path:b.dataset.path,preview:b.dataset.preview,value:b.dataset.value,message:b.dataset.message,revision:b.dataset.revision,press});else if(b.dataset.id)api.postMessage({id:b.dataset.id,press});});
+document.addEventListener('keydown',e=>{const t=e.target,menu=t.closest?.('details[data-menu]');if(e.key==='Escape'){const open=menu?.open?menu:document.querySelector('details[data-menu][open]');if(open){e.preventDefault();open.open=false;open.querySelector('summary')?.focus();return;}}if(menu&&(e.key==='ArrowDown'||e.key==='ArrowUp')){const items=[...menu.querySelectorAll('.menu-item:not(:disabled)')],down=e.key==='ArrowDown',at=items.indexOf(t);if(!items.length)return;e.preventDefault();menu.open=true;items[at<0?(down?0:items.length-1):(at+(down?1:items.length-1))%items.length].focus();return;}if(t.matches?.('[data-tab]')&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){const all=[...document.querySelectorAll('[data-tab]')];e.preventDefault();selectTab(all[(all.indexOf(t)+(e.key==='ArrowRight'?1:all.length-1))%all.length].dataset.tab,true);return;}if(t.matches?.('textarea[data-reply]')&&e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();reply(t.dataset.reply);}if(t.matches?.('[data-review-search]')){if(e.key==='Escape'){e.preventDefault();if(t.value){keepSearch();t.value='';postSearch();}else openSearch(false);}else if(e.key==='Enter'){e.preventDefault();postSearch();}}});
+document.addEventListener('input',e=>{if(e.target.matches('textarea[data-reply]'))e.target.setCustomValidity('');if(e.target.matches('[data-review-search]')){keepSearch();clearTimeout(searchTimer);searchTimer=setTimeout(postSearch,150);}});
 document.addEventListener('change',e=>{if(e.target.matches('[data-interval]'))api.postMessage({command:'setCheckInterval',value:e.target.value==='live'?'live':Number(e.target.value)});});
 window.addEventListener('message',e=>{
  if(e.data?.type!=='render')return;
@@ -504,12 +570,16 @@ function render(html){
  const focused=document.hasFocus(),active=document.activeElement,textToggle=active?.dataset?.textToggle,key=active?.dataset?.command,id=active?.dataset?.id,path=active?.dataset?.path,value=active?.dataset?.value,interval=active?.hasAttribute('data-interval'),activeTab=active?.dataset?.tab,section=active?.tagName==='SUMMARY'?active.parentElement?.dataset?.section:undefined,menu=active?.closest?.('details[data-menu]')?.dataset.menu,openMenu=document.querySelector('details[data-menu][open]')?.dataset.menu,scroll=window.scrollY,detailScroll=document.querySelector('.detail-col')?.scrollTop;
  // Unsent reply text, its caret and focus survive re-rendering.
  const typed=[...document.querySelectorAll('textarea[data-reply]')].filter(t=>t.value).map(t=>({id:t.dataset.reply,value:t.value,active:t===active,start:t.selectionStart,end:t.selectionEnd,rows:t.rows}));
+ const oldBox=searchBox(),search=oldBox&&{value:oldBox.value,active:oldBox===active,start:oldBox.selectionStart,end:oldBox.selectionEnd};
  document.getElementById('project').innerHTML=html;restoreDetails();restoreTab();
+ // The search text the extension has not drawn yet stays in the box; once it has, the extension's text is kept.
+ const box=searchBox();if(box&&search){if(searchTimer!==undefined||searchSent!==undefined&&box.value!==searchSent)box.value=search.value;else searchSent=undefined;if(search.active&&focused){box.focus({preventScroll:true});box.setSelectionRange(search.start,search.end);}}
+ showSearch();
  // A menu left open stays open through an update; the focus returns to it, or to its button.
  const menuEl=name=>name&&document.querySelector('details[data-menu="'+name+'"]');if(menuEl(openMenu))menuEl(openMenu).open=true;
  for(const t of typed){const box=document.querySelector('textarea[data-reply="'+CSS.escape(t.id)+'"]');if(!box)continue;box.value=t.value;if(t.active&&focused){box.focus({preventScroll:true});box.setSelectionRange(t.start,t.end);}}
  const detail=document.querySelector('.detail-col');if(detail&&detailScroll!==undefined)detail.scrollTop=detailScroll;
- if(typed.some(t=>t.active))return window.scrollTo(0,scroll);
+ if(typed.some(t=>t.active)||search?.active&&box)return window.scrollTo(0,scroll);
  const next=menu&&!key?menuEl(menu)?.querySelector('summary'):textToggle?document.querySelector('[data-text-toggle="'+CSS.escape(textToggle)+'"]'):activeTab?document.querySelector('[data-tab="'+activeTab+'"]'):section?[...document.querySelectorAll('details[data-section]')].find(d=>d.dataset.section===section)?.querySelector('summary'):interval?document.querySelector('[data-interval]'):[...document.querySelectorAll('button')].find(b=>id?b.dataset.id===id:key&&b.dataset.command===key&&b.dataset.path===path&&b.dataset.value===value);
  if(focused)next?.focus({preventScroll:true});window.scrollTo(0,scroll);
 }

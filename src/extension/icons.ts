@@ -22,7 +22,8 @@ const paths = {
   edit: '<path d="M11 2.5 13.5 5 6 12.5 2.5 13.5 3.5 10zM9.5 4l2.5 2.5"/>',
   warning: '<path d="M8 2.5 14.5 13.5h-13zM8 6.5v3.5m0 1.8v.2"/>',
   trash: '<path d="M2.5 4h11M6 4V2.5h4V4m-6.5 0 .7 9.5h6.6l.7-9.5M6.5 6.5V11m3-4.5V11"/>',
-  // The Review list's order and author menus.
+  // The Review list's search, order and author menus.
+  search: '<circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/>',
   sort: '<path d="M5 13V3M2.5 5.5 5 3l2.5 2.5M11 3v10m-2.5-2.5L11 13l2.5-2.5"/>',
   person: '<circle cx="8" cy="5.5" r="2.5"/><path d="M3 13.5c.6-2.5 2.6-4 5-4s4.4 1.5 5 4"/>',
   reply: '<path d="M6.5 3.5 2.5 7.5l4 4M2.5 7.5H9a4.5 4.5 0 0 1 4.5 4.5v1"/>',
