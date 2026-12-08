@@ -6,7 +6,7 @@ All notable user-facing changes to Turnleaf are listed here, newest first. The f
 
 ### Added
 
-- The Review tab can search its comments and suggestions: the new **Search** icon next to **Sort** opens a box, and the list shows only what holds every word typed, in any message, an author's name, the commented text, a suggestion's text or the file name, ignoring case and accents. Matches are marked, the chips count only them, and **Accept all** and **Reject all** are hidden while searching. The editor shows the same comments as before. The search works in **Open Larger View** too and is kept until the window closes or another project is linked. See [The Review tab](docs/guide/comments.md#the-review-tab).
+- The Review tab can search its comments and suggestions: the new **Search** icon next to **Sort** opens a box, and the list shows only what holds every word typed, in any message, an author's name, the commented text (its first 80 characters), a suggestion's text or the file path, ignoring case and accents. Matches are marked, the chips count only them, and **Accept all** and **Reject all** are hidden while searching. The editor shows the same comments as before. The search works in **Open Larger View** too and is kept until the window closes or another project is linked. See [The Review tab](docs/guide/comments.md#the-review-tab).
 
 ## 0.10.11
 

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseDocument } from 'htmlparser2';
 import { Element, isTag, NodeWithChildren } from 'domhandler';
-import { projectContent, projectPanel, ProjectView, OutgoingView, reviewFilterDefault, matchesThreadFilter, matchesSuggestionFilter, reviewAuthors, threadAuthorKey, authorCounts, searchWords, matchesSearch, marked } from '../src/extension/panel';
+import { projectContent, projectPanel, ProjectView, OutgoingView, reviewFilterDefault, matchesThreadFilter, matchesSuggestionFilter, reviewAuthors, threadAuthorKey, authorCounts, searchWords, matchesSearch, marked, searchExcerpt } from '../src/extension/panel';
 import { historyPage } from '../src/extension/history';
 import { shortDateTime } from '../src/extension/format';
 
@@ -619,4 +619,29 @@ test('the Review search narrows the list and the chips, marks matches and leaves
   assert.match(projectContent(view({ ...base, reviewSearch: 'colour anna' })), /Use the same <mark>colour<\/mark>/, 'Several words: all must match');
   assert.equal(elements(projectContent(view({ ...base, reviewSearch: 'colour anna' }))).filter(n => n.name === 'article').length, 3);
   assert.equal(elements(projectContent(view({ ...base, reviewSearch: '   ' }))).filter(n => n.name === 'article').length, 8, 'Spaces alone do not filter');
+});
+
+test('the Review search folds ß, final sigma and separate accents, and shows what matched', () => {
+  assert(matchesSearch(['ΟΣ'], searchWords('ος')), 'Final sigma'); assert(matchesSearch(['Straße'], searchWords('STRASSE')), 'ß as ss');
+  assert.equal(marked('Cafe\u0301 au lait', searchWords('CAFE')), '<mark>Cafe\u0301</mark> au lait', 'An accent typed after its letter stays in the mark');
+  assert.equal(marked('Straße', searchWords('strasse')), '<mark>Straße</mark>');
+  const long = 'x'.repeat(700) + ' the needle here';
+  assert.match(searchExcerpt(long, searchWords('needle'), 600), /^…x+ the needle here$/, 'A match past the clip starts the excerpt shortly before it');
+  assert.equal(searchExcerpt('short text', searchWords('needle'), 600), 'short text');
+  const message = (id: string, author: string, text: string) => ({ id, author, text });
+  const row = (id: string, path: string, excerpt: string, messages: ReturnType<typeof message>[]) => ({ path, docId: 'd', line: 2, excerpt, anchor: { label: 'unchanged', ranges: [] }, thread: { id, resolved: false, messages } }) as any;
+  // Words found in different parts: the card shows the reply and the commented text that hold them.
+  const split = projectContent(view({ activePath: 'main.tex', rows: [row('t', 'main.tex', 'filter palette', [message('a', 'Anna Weber', 'Look here.'), message('b', 'Ben Ito', 'Recheck spectral bins'), message('c', 'Carla Diaz', 'Agreed.')])], reviewSearch: 'spectral palette' }));
+  const card = split.slice(0, split.indexOf('reply-list'));
+  assert.match(card, /Recheck <mark>spectral<\/mark> bins/); assert.match(card, /reply 1 of 2/); assert.match(card, /filter <mark>palette<\/mark>/);
+  // A long suggestion shows its match.
+  const suggestion = { id: 's', path: 'main.tex', line: 3, pos: 1, kind: 'insert' as const, text: long, author: 'Anna Weber' };
+  assert.match(projectContent(view({ activePath: 'main.tex', rows: [], suggestionRows: [suggestion], reviewSearch: 'needle' })), /the <mark>needle<\/mark> here/);
+  // A match only in the file path shows the path, in Current file too.
+  const chapter = { activePath: 'chapters/intro.tex', rows: [row('t', 'chapters/intro.tex', '', [message('a', 'Anna Weber', 'Hello')])], reviewSearch: 'chapters' };
+  assert.match(projectContent(view(chapter)), /class="file-heading">.*<mark>chapters<\/mark>\/intro\.tex/, 'As the file heading');
+  assert.match(projectContent(view({ ...chapter, reviewSort: 'created' })), /class="chip"><mark>chapters<\/mark>\/intro\.tex · L2/, 'On the card when ordered by time');
+  assert.doesNotMatch(projectContent(view({ ...chapter, reviewSearch: 'hello' })), /file-heading/, 'Not when the path did not match');
+  // A thread whose only message is queued for deletion still draws.
+  for (const surface of ['sidebar', 'panel'] as const) assert.match(projectContent(view({ activePath: 'main.tex', rows: [row('t', 'main.tex', '', [])] }), surface), /Unknown author/);
 });
